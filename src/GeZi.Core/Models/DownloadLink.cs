@@ -23,5 +23,7 @@ namespace GeZi.Core.Models
         public string DownloadUrl { get; set; }
         public string Name { get; set; }
         public long Size { get; set; }
+        /// <summary>没有 download_url 的真实原因（风控/会员额度/大小限制等）；有 URL 时为 null。</summary>
+        public string ErrorReason { get; set; }
     }
 }

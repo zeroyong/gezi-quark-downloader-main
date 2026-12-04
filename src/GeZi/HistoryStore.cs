@@ -32,6 +32,13 @@ namespace GeZi
         [DataMember(Order = 3)] public string Path { get; set; }     // 本地完整路径，供"打开/定位"
         [DataMember(Order = 4)] public string Status { get; set; }   // 完成 / 失败 / 已取消 ...
         [DataMember(Order = 5)] public string Time { get; set; }     // "yyyy-MM-dd HH:mm:ss"
+
+        /// <summary>
+        /// 这条下载属于哪个平台（"quark" / "uc" / "github"）。2026-12-13 新增。
+        /// <para>借鉴 YunX HistoryEntity.platform：历史条目带平台标识，UI 可据此画
+        /// 平台小图标区分来源。空值 = 老记录（未标平台），UI 回落通用图标。</para>
+        /// </summary>
+        [DataMember(Order = 6)] public string ProviderId { get; set; }
     }
 
     /// <summary>
@@ -304,8 +311,9 @@ namespace GeZi
             return list;
         }
 
-        /// <summary>追加一条历史。超出上限时丢最旧的。</summary>
-        public static void AddHistory(string name, string size, string path, string status)
+        /// <summary>追加一条历史。超出上限时丢最旧的。providerId：平台标识（quark/uc/github），可空。</summary>
+        public static void AddHistory(string name, string size, string path, string status,
+            string providerId = null)
         {
             // ⚠️ 读不到就**不写** —— 拿空表写回去会覆盖掉磁盘上已有的历史。
             var s = Load();
@@ -317,6 +325,7 @@ namespace GeZi
                 Path = path,
                 Status = status,
                 Time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                ProviderId = providerId,
             });
             if (s.Records.Count > MaxRecords)
                 s.Records.RemoveRange(0, s.Records.Count - MaxRecords);
@@ -345,6 +354,18 @@ namespace GeZi
             var s = Load() ?? EmptyState();
             var list = new List<ShareHistoryEntry>(s.Shares);
             list.Reverse();   // 存储是"旧的在前"，给 UI 时翻成"新的在前"
+
+            // 【2026-12-03 用户反馈】「只要仓库一致 那么只保留主地址，release去掉」。
+            // AddShareHistory 已改成恒用仓库主地址 + 前缀去重，但**历史里已有的旧重复项**
+            // （修复前写入的 `…/releases/tag/v1.5.4` 那些）还在磁盘上 → 这里读的时候
+            // 做一次归并：同一 GitHub 仓库只保留**最短的那条**（即主地址），
+            // 其余子路径记录丢弃；置顶/收藏状态合并到保留项上。
+            int before = list.Count;
+            list = DedupGitHubRepos(list);
+            // 发生了归并 → 顺手把干净的结果**回写磁盘**（一次性清理旧重复项），
+            // 否则每次启动都要重新算，磁盘里那几条冗余也永远留着。
+            if (list.Count < before) PersistDedupedShares(list);
+
             if (list.TrueForAll(x => !x.Pinned && !x.Starred))
                 return list;
 
@@ -353,6 +374,87 @@ namespace GeZi
             result.AddRange(list.FindAll(x => !x.Starred && x.Pinned));
             result.AddRange(list.FindAll(x => !x.Starred && !x.Pinned));
             return result;
+        }
+
+        /// <summary>
+        /// 把归并后的分享历史写回磁盘（只动 Shares 段，其他字段原样保留）。
+        /// <para>用于「一次性清理历史里已存在的重复 GitHub 记录」：读取时发现条数变少
+        /// 就调用一次，之后磁盘里就只有主地址了，不会再反复计算。</para>
+        /// </summary>
+        private static void PersistDedupedShares(List<ShareHistoryEntry> deduped)
+        {
+            try
+            {
+                var s = Load();
+                if (s == null) return;
+                // 存储顺序是"旧的在前" → 把 UI 顺序（新的在前）翻回去
+                var stored = new List<ShareHistoryEntry>(deduped);
+                stored.Reverse();
+                s.Shares = stored;
+                Save(s);
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// 合并同一 GitHub 仓库的多条历史（主地址 + 各 tag/子路径）。
+        /// <para>保留 pwdId **最短**的那条（= 仓库主地址 `https://github.com/o/r`），
+        /// 把被丢弃项的时间取最新、置顶/收藏状态做 OR 合并。
+        /// 非 GitHub 记录（夸克/UC 的不透明 pwdId）原样保留，不做任何归并。</para>
+        /// </summary>
+        private static List<ShareHistoryEntry> DedupGitHubRepos(List<ShareHistoryEntry> list)
+        {
+            if (list == null || list.Count < 2) return list;
+            try
+            {
+                // 按"仓库主地址"分组；非 GitHub 的用自身 pwdId 当 key（永不合并）
+                var keep = new Dictionary<string, ShareHistoryEntry>(StringComparer.OrdinalIgnoreCase);
+                var order = new List<string>();
+                foreach (var e in list)
+                {
+                    string key = e.PwdId ?? "";
+                    if (!string.Equals(e.ProviderId, "github", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 非 GitHub：key 加前缀避免与仓库地址撞车
+                        key = "\u0001" + key;
+                    }
+                    else
+                    {
+                        // GitHub：截到 owner/repo 两段，作为仓库身份
+                        string norm = key.TrimEnd('/');
+                        const string gh = "https://github.com/";
+                        if (norm.StartsWith(gh, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string rest = norm.Substring(gh.Length);
+                            string[] seg = rest.Split('/');
+                            if (seg.Length >= 2) key = gh + seg[0] + "/" + seg[1];
+                        }
+                    }
+
+                    ShareHistoryEntry prev;
+                    if (!keep.TryGetValue(key, out prev))
+                    {
+                        keep[key] = e;
+                        order.Add(key);
+                    }
+                    else
+                    {
+                        // 合并：置顶/收藏 OR；时间取较新；pwdId 取更短的（主地址）
+                        prev.Pinned = prev.Pinned || e.Pinned;
+                        prev.Starred = prev.Starred || e.Starred;
+                        if (string.CompareOrdinal(e.Time, prev.Time) > 0) prev.Time = e.Time;
+                        if ((e.PwdId ?? "").Length < (prev.PwdId ?? "").Length)
+                        {
+                            prev.PwdId = e.PwdId;
+                            prev.ShareUrl = e.ShareUrl;
+                        }
+                    }
+                }
+                var result = new List<ShareHistoryEntry>(keep.Count);
+                foreach (string k in order) result.Add(keep[k]);
+                return result;
+            }
+            catch { return list; }
         }
 
         /// <summary>
@@ -378,7 +480,24 @@ namespace GeZi
                 string prevUrl = null;
                 for (int i = s.Shares.Count - 1; i >= 0; i--)
                 {
-                    if (string.Equals(s.Shares[i].PwdId, pwdId, StringComparison.Ordinal))
+                    string oldPwd = s.Shares[i].PwdId;
+                    bool same = string.Equals(oldPwd, pwdId, StringComparison.Ordinal);
+                    // 【2026-12-03 用户反馈】「历史记录会重复记录，只要仓库一致
+                    // 那么只保留主地址，release去掉」。
+                    //
+                    // 【问题】GitHub 的 pwdId 是完整 URL：解析
+                    // `github.com/o/r` 与 `github.com/o/r/releases/tag/v1.5.4`
+                    // 会各存一条，历史列表里同一仓库出现两次（截图证据）。
+                    // 【修法】GitHub 仓库主地址（`https://github.com/{owner}/{repo}`）
+                    // 是任何子路径（/releases/tag/…、/tree/…）的**前缀**，所以
+                    // 「旧记录的 pwdId 以新 pwdId + "/" 开头」也算同一条 → 一并清掉。
+                    // 只对 github.com 生效，避免误伤夸克/UC 的 pwdId（那是不透明串）。
+                    if (!same && providerId == "github"
+                        && oldPwd != null && pwdId != null
+                        && oldPwd.StartsWith(pwdId.TrimEnd('/') + "/", StringComparison.OrdinalIgnoreCase))
+                        same = true;
+
+                    if (same)
                     {
                         wasPinned = wasPinned || s.Shares[i].Pinned;
                         // 【2026-11-10】收藏状态同样必须带过来 —— 用户重新解析一次这条分享，

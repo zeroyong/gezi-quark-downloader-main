@@ -66,10 +66,25 @@ namespace GeZi
             get { return string.IsNullOrEmpty(Format) ? Title : Title + " " + Format; }
         }
 
-        /// <summary>平台中文名。</summary>
+        /// <summary>平台中文名（对齐文析 CloudPlatform 的主要项）。</summary>
         public string PlatformName
         {
-            get { return string.Equals(PlatformId, "uc", StringComparison.OrdinalIgnoreCase) ? "UC" : "夸克"; }
+            get
+            {
+                if (string.IsNullOrEmpty(PlatformId)) return "夸克";
+                switch (PlatformId.ToLowerInvariant())
+                {
+                    case "uc": return "UC";
+                    case "tianyi": return "天翼";
+                    case "115": return "115";
+                    case "xunlei": return "迅雷";
+                    case "pikpak": return "PikPak";
+                    case "baidu": return "百度";
+                    case "ali": return "阿里";
+                    case "123": return "123";
+                    default: return "夸克";
+                }
+            }
         }
 
         /// <summary>链接状态的中文文案。</summary>
@@ -253,6 +268,80 @@ namespace GeZi
                     SharedAt = new DateTime(2026, 10, 21),
                     Health = LinkHealth.Bad,
                     ShareUrl = "https://drive.uc.cn/s/demo0006",
+                },
+
+                // ===== 以下为复刻文析截图补的多平台演示样例（2026-11-21）=====
+                // 目的：让平台芯片（图标 + 命中数）与各平台图标真实呈现。
+                // 【接真源】这些 mock 会被真实搜索结果替换。
+                new ResourceItem
+                {
+                    Title = "重生之小说巨头", Desc = "重生之小说巨头",
+                    PlatformId = "quark", Size = 12 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 26), Health = LinkHealth.Ok,
+                    ShareUrl = "https://pan.quark.cn/s/demo0101",
+                },
+                new ResourceItem
+                {
+                    Title = "小说主角们入侵现实后", Desc = "小说主角们入侵现实后",
+                    PlatformId = "quark", Size = 8 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 26), Health = LinkHealth.Ok,
+                    ShareUrl = "https://pan.quark.cn/s/demo0102",
+                },
+                new ResourceItem
+                {
+                    Title = "小说灯笼.mobi", Desc = "小说灯笼.mobi",
+                    PlatformId = "quark", Size = 2 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 26), Health = LinkHealth.Ok,
+                    ShareUrl = "https://pan.quark.cn/s/demo0103",
+                },
+                new ResourceItem
+                {
+                    Title = "天翼·小说合集", Desc = "天翼云盘分享的小说合集",
+                    PlatformId = "tianyi", Size = 22 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 25), Health = LinkHealth.Ok,
+                    ShareUrl = "https://cloud.189.cn/t/demo0104",
+                },
+                new ResourceItem
+                {
+                    Title = "115·网文精选", Desc = "115 网盘精选网文",
+                    PlatformId = "115", Size = 15 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 24), Health = LinkHealth.Unknown,
+                    ShareUrl = "https://115.com/s/demo0105",
+                },
+                new ResourceItem
+                {
+                    Title = "迅雷·小说资源包", Desc = "迅雷云盘小说资源",
+                    PlatformId = "xunlei", Size = 30 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 23), Health = LinkHealth.Ok,
+                    ShareUrl = "https://pan.xunlei.com/s/demo0106",
+                },
+                new ResourceItem
+                {
+                    Title = "PikPak·轻小说", Desc = "PikPak 轻小说合集",
+                    PlatformId = "pikpak", Size = 5 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 22), Health = LinkHealth.Ok,
+                    ShareUrl = "https://mypikpak.com/s/demo0107",
+                },
+                new ResourceItem
+                {
+                    Title = "百度·小说吧", Desc = "百度网盘小说分享",
+                    PlatformId = "baidu", Size = 18 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 21), Health = LinkHealth.Unknown,
+                    ShareUrl = "https://pan.baidu.com/s/demo0108", Passcode = "abcd",
+                },
+                new ResourceItem
+                {
+                    Title = "阿里·书库", Desc = "阿里云盘书库",
+                    PlatformId = "ali", Size = 26 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 20), Health = LinkHealth.Ok,
+                    ShareUrl = "https://www.alipan.com/s/demo0109",
+                },
+                new ResourceItem
+                {
+                    Title = "123·小说盘", Desc = "123 云盘小说",
+                    PlatformId = "123", Size = 9 * 1024 * 1024,
+                    SharedAt = new DateTime(2026, 11, 19), Health = LinkHealth.Ok,
+                    ShareUrl = "https://www.123pan.com/s/demo0110",
                 },
             };
         }

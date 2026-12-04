@@ -2019,7 +2019,28 @@ namespace GeZi
                 _settings.LastBrowseWasShare = ShareMode;
                 _settings.LastBrowseFid = _curFid ?? "0";
 
-                if (ShareMode)
+                // 【2026-12-03 用户反馈】「原先不是 GitHub 吗 现在为什么一直重启的话
+                // 会展示之前的夸克的网址，而且列表页无法加载 GitHub 不能记忆恢复吗」
+                //
+                // 【真因】原来只有「分享 / 网盘」两态，GitHub 仓库浏览走进 else 分支
+                // （ShareMode=false）→ 被当成"我的网盘"记成 ProviderId="quark"，
+                // 还清空了分享标识。于是重启后按夸克分享恢复，GitHub 的伪 fid
+                // （ghr:/ghs:/gha:）配着夸克 stoken，列表当然加载不出来。
+                // 【修法】GitHub 模式单独记一份状态，恢复时优先走它。
+                bool ghMode = _ghActive && !string.IsNullOrEmpty(_ghOwner) && !string.IsNullOrEmpty(_ghRepo);
+                _settings.LastBrowseWasGitHub = ghMode;
+                if (ghMode)
+                {
+                    _settings.LastGitHubOwner = _ghOwner;
+                    _settings.LastGitHubRepo = _ghRepo;
+                    // GitHub 不是网盘分享，清掉分享标识避免重启后误恢复夸克分享
+                    _settings.LastSharePwdId = "";
+                    _settings.LastSharePasscode = "";
+                    _settings.LastShareStartFid = "0";
+                    _settings.LastShareUrl = "";
+                    _settings.LastBrowseProviderId = "github";
+                }
+                else if (ShareMode)
                 {
                     _settings.LastSharePwdId = _pwdId ?? "";
                     _settings.LastSharePasscode = _sharePasscode ?? "";
@@ -2152,6 +2173,18 @@ namespace GeZi
 
                 // 用户在设置里关掉了 → 直接不恢复（保持原有的"从根目录开始"行为）
                 if (!_settings.RestoreBrowseOnStartup) return;
+
+                // 【2026-12-03 用户反馈】GitHub 仓库也要能记忆恢复。
+                // 优先级最高：上次停在 GitHub 就恢复 GitHub，不要跳回夸克分享。
+                if (_settings.LastBrowseWasGitHub
+                    && !string.IsNullOrEmpty(_settings.LastGitHubOwner)
+                    && !string.IsNullOrEmpty(_settings.LastGitHubRepo))
+                {
+                    string ghUrl = "https://github.com/" + _settings.LastGitHubOwner + "/" + _settings.LastGitHubRepo;
+                    Log("[GitHub] 恢复上次浏览的仓库：" + _settings.LastGitHubOwner + "/" + _settings.LastGitHubRepo);
+                    HandleGitHubParse(ghUrl);
+                    return;
+                }
 
                 bool wantShare = _settings.LastBrowseWasShare;
                 string fid = _settings.LastBrowseFid;
@@ -2719,6 +2752,22 @@ namespace GeZi
 
         private async void OnParseClick(object sender, RoutedEventArgs e)
         {
+            // 【GitHub 下载】github.com/raw 直链/仓库链接在这里先拦一道：
+            // 命中 file 直链或仓库链接时按 GitHub 流程处理完直接 return；
+            // 非 GitHub 链接（含账号主页）返回 false，照常走下面的网盘解析流程。
+            // 绝不能让 github.com 链接落到网盘解析 —— 去解析夸克必报"分享不存在"。
+            if (GitHubBridge.TryHandleParse(this, LinkBox.Text)) return;
+
+            // 【2026-12-03 用户反馈】「如果资源页点击 其他网盘的 之前的 GitHub readme
+            // 会一直显示，没有隐藏」。
+            //
+            // 【真因】GhLeaveMode 原来只在 FillAndParse（历史记录/剪贴板那条路）里调，
+            // 而 OnParseClick 这条主路径**从来没调** → 上一次浏览 GitHub 仓库留下的
+            // README 面板会一直挂在文件列表下方，即使用户已经解析了夸克/UC 分享。
+            // 【修法】确认不是 GitHub 链接后立刻退出 GitHub 模式（隐藏 README、
+            // 清掉 _ghOwner/_ghRepo/_ghActive），再走网盘解析。
+            GhLeaveMode();
+
             string url = LinkBox.Text.Trim();
             if (string.IsNullOrEmpty(url))
             {
@@ -3403,6 +3452,11 @@ namespace GeZi
                     // 不是可识别的分享链接（含"夸克口令"）。这里**刻意什么都不做、也不弹窗**：
                     // 剪贴板通知不是用户在本程序里发起的动作，为一句"这不能解析"打断他很粗暴
                     // —— 何况口令在聊天记录里到处都是，复制顺手就会触发。
+
+                    // 【2026-12-13 新增】但 GitHub 链接走独立通道：内部自己做了
+                    // 严格域校验（只认 github.com/www.github.com）+ 连发去重 +
+                    // 有反馈（Log + 提示条），不满足条件时同样静默返回。
+                    TryAutoParseGitHubFromClipboard(text);
                     return;
                 }
 
@@ -3573,6 +3627,9 @@ namespace GeZi
         /// </summary>
         private void FillAndParse(string url, string passcode)
         {
+            // 【GitHub 2026-12-13】重新解析夸克/UC 分享 = 离开 GitHub 列表模式
+            //（GitHub 链接不走 FillAndParse，在 OnParseClick 的 GitHub 拦截里处理）。
+            GhLeaveMode();
             try
             {
                 // ① 必须切回「分享链接」模式 —— 这不只是"让结果看得见"：
@@ -3739,6 +3796,13 @@ namespace GeZi
         private static string HistoryMetaOf(ShareHistoryEntry it)
         {
             var sb = new StringBuilder(FormatHistoryTime(it.Time));
+            // 【2026-12-13】GitHub 条目的 PwdId �的是完整链接（去重 key），原样截断成
+            // "/s/https:/…" 没法读 —— 显示 owner/repo 形式更直观。
+            if (string.Equals(it.EffectiveProviderId, "github", StringComparison.OrdinalIgnoreCase))
+            {
+                sb.Append(" · ").Append(ShortGithubLabel(it.PwdId));
+                return sb.ToString();
+            }
             if (!string.IsNullOrEmpty(it.PwdId))
             {
                 sb.Append(" · /s/");
@@ -3747,6 +3811,19 @@ namespace GeZi
             if (!string.IsNullOrEmpty(it.Passcode))
                 sb.Append(" · 提取码 ").Append(it.Passcode);
             return sb.ToString();
+        }
+
+        /// <summary>GitHub 链接 → "github.com/owner/repo"（截掉协议头，超长省略）。</summary>
+        private static string ShortGithubLabel(string url)
+        {
+            string s = url ?? "";
+            int i = s.IndexOf("github.com/", StringComparison.OrdinalIgnoreCase);
+            if (i < 0) return s;
+            s = s.Substring(i);
+            int q = s.IndexOfAny(new[] { '?', '#' });
+            if (q >= 0) s = s.Substring(0, q);
+            if (s.Length > 40) s = s.Substring(0, 40) + "…";
+            return s;
         }
 
         /// <summary>造一行历史。整行是个 Button，点 = 重新解析那条分享。</summary>
@@ -3780,7 +3857,21 @@ namespace GeZi
             };
             glyph.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty,
                 it.IsFolder ? "WarningBrush" : "TextTertiaryBrush");
-            icon.Child = glyph;
+
+            // 【2026-12-13 平台小图标（借鉴 YunX PlatformLogos）】记录里有平台标识且
+            // 图标资源存在 → glyph 位换成平台官方图（GitHub / 夸克 / UC 各自可辨）；
+            // 没有映射的（老记录/其他平台）回落通用文件/文件夹图标。
+            ImageSource platformIcon = GhPlatformIconOf(it.EffectiveProviderId);
+            if (platformIcon != null)
+                icon.Child = new Image
+                {
+                    Source = platformIcon,
+                    Width = 20, Height = 20,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+            else
+                icon.Child = glyph;
 
             var meta = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             meta.Children.Add(new TextBlock
@@ -3983,6 +4074,15 @@ namespace GeZi
 
             HideHistoryPanel();
 
+            // 【2026-12-13】GitHub 条目：直接走 GitHub 解析（铺 releases 列表），
+            // 绝不能掉进下面的网盘解析流程（夸克客户端解析 github.com 必报"分享不存在"）。
+            if (string.Equals(it.EffectiveProviderId, "github", StringComparison.OrdinalIgnoreCase))
+            {
+                Log("从解析历史打开 GitHub 仓库：" + it.Name);
+                HandleGitHubParse(it.PwdId);
+                return;
+            }
+
             // 【2026-11-02 三修】按**记录里的真实链接**判断平台。
             // 用户原话：「你根据链接来啊，是夸克平台 直接请求夸克对应不就行了」。
             // 老记录没有 ShareUrl → 退回 ProviderId → 再退回当前平台。
@@ -4109,6 +4209,9 @@ namespace GeZi
             //    不挡的话会连着推两次 _fidStack / _pathList（面包屑多一层、"上一级"错位），
             //    两个 LoadDirAsync 还会并发赛跑，谁后回来谁覆盖。
             if (_loadingDir) return;
+
+            // 【GitHub 2026-12-13】确保 release 层目录缓存就位（不拦截，缓存命中即零网络）。
+            GhPrepareDirCache(dir);
 
             // ② 吞掉"双击的第二下"。用户习惯性双击时第一下已经把目录换掉了，
             //    第二下的落点要么还在旧行上、要么落在刷新后的新行上 ——
@@ -4484,7 +4587,7 @@ namespace GeZi
             if (ReferenceEquals(sender, FileList) && mods == ModifierKeys.None)
             {
                 var pvItem = FileList.ItemContainerGenerator.ItemFromContainer(item) as ShareFileItem;
-                if (pvItem != null && !pvItem.IsDir &&
+                if (pvItem != null && !pvItem.IsDir && pvItem.DirectUrl == null &&
                     ShareFileItem.PreviewKindOf(pvItem.Name) != ShareFileItem.PreviewKind.None)
                 {
                     e.Handled = true;
@@ -5125,6 +5228,9 @@ namespace GeZi
             foreach (var d in dirs)
             {
                 if (d == null || string.IsNullOrEmpty(d.Fid)) continue;
+                // GitHub release 目录行（fid 前缀 ghr:）没有网盘目录概念，DirSizeFailed 已设 true 显示「—」，
+                // 不能被后台大小扫描当夸克目录请求（会反复报「文件没有被分享」刷屏）。
+                if (d.Fid.StartsWith("ghr:", StringComparison.Ordinal)) continue;
                 long cached;
                 if (_dirSizeCache.TryGetValue(DirSizeKey(d.Fid), out cached))
                 {
@@ -5433,7 +5539,11 @@ namespace GeZi
         /// </remarks>
         private async void OnDownloadSelectedNoSave(object sender, RoutedEventArgs e)
         {
-            if (!ShareMode)
+            // 【GitHub 2026-12-13】GitHub 直链任务不在分享模式（ShareMode=false），
+            // 但它们是"本来就没有转存概念"的直链文件，d 键应照常下载——
+            // 放行后 StartDownloadAsync 开头的 GhTryDownloadDirect 会分流直链入队。
+            bool ghDirect = GhHasDirectItems(FileList.SelectedItems.Cast<ShareFileItem>().ToList());
+            if (!ShareMode && !ghDirect)
             {
                 Log("「免转存下载」只在分享模式下可用（网盘文件无需转存）。");
                 return;
@@ -6062,6 +6172,7 @@ namespace GeZi
                 ShareFileItem target = null;
                 if (FileList != null && FileList.SelectedItem is ShareFileItem sel
                     && !sel.IsDir
+                    && sel.DirectUrl == null   // 【GitHub 2026-12-13】附件不走网盘预览
                     && ShareFileItem.PreviewKindOf(sel.Name) == ShareFileItem.PreviewKind.Image)
                 {
                     target = sel;
@@ -6072,7 +6183,7 @@ namespace GeZi
                 {
                     foreach (var f in _files)
                     {
-                        if (f == null || f.IsDir) continue;
+                        if (f == null || f.IsDir || f.DirectUrl != null) continue;   // GitHub 附件跳过
                         if (ShareFileItem.PreviewKindOf(f.Name) == ShareFileItem.PreviewKind.Image)
                         {
                             target = f;
@@ -7143,6 +7254,10 @@ namespace GeZi
         private async Task StartDownloadAsync(List<ShareFileItem> selected, bool forceNoSave = false,
             CancellationToken ct = default(CancellationToken))
         {
+            // 【GitHub 2026-12-13】附件直链分流：不需要网盘 provider、不走夸克取链，
+            // 直接按镜像直链入队（多线程下载照旧）。非 GitHub 条目原样返回 false。
+            if (GhTryDownloadDirect(selected)) return;
+
             // 【2026-11-02 P1 修·回归】原来这里判的是 `_client == null`（夸克客户端）。
             // UC 平台下 _client 永远为 null → 按 d 直接 return，而且**只写日志不提示**，
             // 用户感觉就是「选中文件按 d 没有任何反应」。用户实测反馈了这一点。
@@ -7378,9 +7493,23 @@ namespace GeZi
                 }
                 if (jobs.Count == 0)
                 {
-                    Log(skipped > 0
-                        ? "这些文件都已在下载队列里，没有新增任务。"
-                        : "没有取得直链（分享者可能关闭直链或游客额度限制）");
+                    if (skipped > 0)
+                    {
+                        Log("这些文件都已在下载队列里，没有新增任务。");
+                    }
+                    else
+                    {
+                        // 【GitHub issue #5】全部取链失败：把各文件真实原因汇总出来，
+                        // 并用 ShowDownloadHint 给用户可见提示（不能再只写一句笼统日志）。
+                        string detail;
+                        lock (_lastFetchFailReasons)
+                            detail = string.Join("；", _lastFetchFailReasons.Values.Take(6));
+                        string msg = "没有取得直链"
+                            + (string.IsNullOrEmpty(detail) ? "（分享者可能关闭直链或游客额度限制）" : "：" + detail)
+                            + "。";
+                        Log(msg);
+                        ShowDownloadHint(msg);
+                    }
                     // 用户要求：检查重复时要给看得见的提示（不能只写日志）
                     if (skipped > 0) ShowDuplicateHint(pathSkippedNames, allSkipped: true);
                     return;
@@ -7466,6 +7595,8 @@ namespace GeZi
                         Token = it.Token, RelDir = relPrefix,
                         // 文件自己的父目录链（= 递归传下来的那一层）
                         ShareFidChain = fidChainPrefix,
+                        // 【GitHub 2026-12-13】附件直链要跟着条目走（下载分流判它）
+                        DirectUrl = it.DirectUrl,
                     });
                 }
             }
@@ -7475,6 +7606,10 @@ namespace GeZi
         private async Task<List<DownloadItem>> GetDownloadItemsAsync(List<ShareFileItem> files,
             bool forceNoSave = false)
         {
+            // 【GitHub 2026-12-13】含 GitHub 附件的批次不走网盘取链，直接构直链任务
+            //（「获取直链 g」也复用这条出口：导出的就是镜像直链）。
+            if (GhHasDirectItems(files)) return GhBuildDownloadItems(files);
+
             if (ShareMode)
             {
                 // 【2026-10-03】用户要求给「免转存下载」一个显式入口。
@@ -7658,7 +7793,14 @@ namespace GeZi
                             ? f.ShareFidChain : browseChain,
                     });
                 else
-                    Log("跳过（无直链）: " + f.Name);
+                {
+                    // 【GitHub issue #5】跳过也带上 API 真实原因（需要会员/风控/分享关闭等）
+                    string why;
+                    lock (_lastFetchFailReasons)
+                        why = _lastFetchFailReasons.TryGetValue(f.Fid, out string w) ? w : null;
+                    Log("跳过（无直链）: " + f.Name
+                        + (string.IsNullOrEmpty(why) ? "" : " — 原因: " + why));
+                }
             }
             return items;
         }
@@ -7783,6 +7925,14 @@ namespace GeZi
         }
 
         /// <summary>
+        /// 最近一次 FetchUrlsWithRetryAsync 取链失败的真实原因（fid → 原因文案）。
+        /// 用字段而非层层 out 传参：StartDownloadFromItems / NoSaveGetItemsAsync
+        /// 与取链函数之间隔着 GetDownloadItemsAsync，传参要改 4 处签名，字段最小侵入。
+        /// </summary>
+        private readonly Dictionary<string, string> _lastFetchFailReasons =
+            new Dictionary<string, string>();
+
+        /// <summary>
         /// 批量取直链 + 多轮重试。对应原版 fetch_links / fetch_share_links。
         ///
         /// 相比早先的实现，补了原版有、C# 之前缺的两点：
@@ -7834,12 +7984,17 @@ namespace GeZi
                     }
 
                     var got = new Dictionary<string, string>();
+                    var gotReason = new Dictionary<string, string>();
                     if (links != null)
                     {
                         foreach (var l in links)
                         {
                             if (!string.IsNullOrEmpty(l.Fid) && !string.IsNullOrEmpty(l.DownloadUrl))
                                 got[l.Fid] = l.DownloadUrl;
+                            // 【GitHub issue #5】即使没有 URL，也要把 API 返回的真实原因
+                            //（需要会员 / 风控 / 分享关闭等）留下来，供失败提示与日志使用。
+                            if (!string.IsNullOrEmpty(l.Fid) && !string.IsNullOrEmpty(l.ErrorReason))
+                                gotReason[l.Fid] = l.ErrorReason;
                         }
                     }
 
@@ -7852,7 +8007,10 @@ namespace GeZi
                         }
                         else
                         {
-                            if (err == null)
+                            string realReason;
+                            if (gotReason.TryGetValue(t.Fid, out realReason))
+                                reason[t.Fid] = realReason;          // Core 给的真实原因优先
+                            else if (err == null)
                                 reason[t.Fid] = "接口未返回该文件的 download_url";
                             next.Add(t);
                         }
@@ -7879,7 +8037,12 @@ namespace GeZi
                         }
                         else
                         {
-                            reason[t.Fid] = "单个请求仍未返回 download_url";
+                            // 优先用 Core 提取的真实原因（需要会员/风控/分享关闭等）
+                            string oneReason = one == null ? null : one
+                                .Where(l => !string.IsNullOrEmpty(l.ErrorReason))
+                                .Select(l => l.ErrorReason).FirstOrDefault();
+                            reason[t.Fid] = string.IsNullOrEmpty(oneReason)
+                                ? "单个请求仍未返回 download_url" : oneReason;
                             still.Add(t);
                         }
                     }
@@ -7898,11 +8061,29 @@ namespace GeZi
                 foreach (var t in pending)
                 {
                     string r;
-                    Log(string.Format("  - {0}  ->  {1}", t.Name, reason.TryGetValue(t.Fid, out r) ? r : "未知"));
+                    // 【GitHub issue #5】直接显示真实原因（如"需要会员"/"文件被风控"），
+                    // 不再笼统写"接口未返回 download_url"。
+                    Log(string.Format("  - {0}  ->  {1}", t.Name,
+                        reason.TryGetValue(t.Fid, out r) && !string.IsNullOrEmpty(r) ? r : "未知原因"));
                 }
                 Log("判断: 接口报错或 code 非 0 多为账号/权限/限流；"
                     + "「无 download_url」多为会员额度或文件被风控；"
                     + "分享直链还可能是分享者已关闭直链，或超出游客可获取的大小限制。");
+            }
+
+            // ---- 保存失败原因，供上层给可见提示（GitHub issue #5）----
+            lock (_lastFetchFailReasons)
+            {
+                _lastFetchFailReasons.Clear();
+                foreach (var kv in reason)
+                    _lastFetchFailReasons[kv.Key] = kv.Value;
+                // 补上文件名（reason 字典的 key 是 fid，提示需要文件名）
+                foreach (var t in targets)
+                {
+                    string r;
+                    if (_lastFetchFailReasons.TryGetValue(t.Fid, out r))
+                        _lastFetchFailReasons[t.Fid] = t.Name + " → " + r;
+                }
             }
 
             // ---- 写回缓存：本次取到的链在 TTL 内可被后续操作复用 ----
@@ -9393,6 +9574,34 @@ namespace GeZi
                 if (!keepPaused) item.Speed = u.Progress.Speed;
                 item.Done = u.Progress.Done;
                 item.Total = u.Progress.Total;
+
+                // 【2026-12-03 用户反馈】「下载完成，进度条不会更新为已完成（下载源码）」
+                //
+                // 【真因】GitHub 的 Source code (zip/tar.gz) 行在列表里 Size=0
+                // （GitHub API 不给 zipball/tarball 大小，只能下载时探测）→
+                // TaskItem.Total=0 → 所有百分比公式都走 `Total > 0 ? … : 0` 分支，
+                // 于是**下完了也一直显示 0.0%**，进度条空着（截图证据：完成 + 3.71MB + 0.0%）。
+                //
+                // 【修法】完成态且 Total<=0 时，用**落盘文件的真实大小**回填 Total/Done
+                // 并直接给 100%。只处理"确实下完了"的情况，不动未完成的进度逻辑。
+                // ⚠️ 必须放在 `item.Total = u.Progress.Total` 之后，否则会被覆盖回 0。
+                if (u.State == JobState.Completed && item.Total <= 0)
+                {
+                    long realSize = 0;
+                    try
+                    {
+                        if (item.Job != null && !string.IsNullOrEmpty(item.Job.Dest)
+                            && System.IO.File.Exists(item.Job.Dest))
+                            realSize = new System.IO.FileInfo(item.Job.Dest).Length;
+                    }
+                    catch { }
+                    if (realSize > 0)
+                    {
+                        item.Total = realSize;
+                        item.Done = realSize;
+                    }
+                    item.Percent = 100;
+                }
                 // 阶段说明（如「正在合并分片」）。非下载态一律清空，
                 // 免得完成/失败后还挂着「正在合并分片」这种残留文案。
                 item.Phase = u.State == JobState.Downloading ? u.Progress.Phase : null;
@@ -9417,7 +9626,16 @@ namespace GeZi
                 string status = u.State == JobState.Completed ? "完成"
                     : u.State == JobState.Failed ? "失败" : "已取消";
                 long sizeBytes = item.Total > 0 ? item.Total : item.Done;
-                HistoryStore.AddHistory(item.Name, Util.FormatSize(sizeBytes), item.Job.Dest, status);
+                // 【2026-12-13】历史条目带平台标识：GitHub 附件按直链特征判定，
+                // 其余按当前登录平台（quark/uc）。UI 画平台小图标用。
+                string histProvider;
+                var histUrl = item.Job != null ? item.Job.Url : null;
+                if (!string.IsNullOrEmpty(histUrl)
+                    && histUrl.IndexOf("github.com", StringComparison.OrdinalIgnoreCase) >= 0)
+                    histProvider = "github";
+                else
+                    histProvider = CurrentProviderId();
+                HistoryStore.AddHistory(item.Name, Util.FormatSize(sizeBytes), item.Job.Dest, status, histProvider);
             }
 
             // ---- 下载完成即清理对应的转存文件 ----
@@ -11521,7 +11739,12 @@ namespace GeZi
         {
             if (t == null || t.Job == null) return null;
             var p = t.Job.Pending;
-            if (p == null || string.IsNullOrEmpty(t.Job.Dest) || string.IsNullOrEmpty(p.Fid))
+            if (p == null || string.IsNullOrEmpty(t.Job.Dest)) return null;
+            // 【2026-12-14】GitHub 直链任务：Fid 为空，但 Url 就是完整直链，
+            // 续传时不需要取链接口（分片进度在 .qmeta 里），直接按 Url 续即可。
+            bool isDirectUrlTask = !p.FromShare && string.IsNullOrEmpty(p.Fid)
+                && !string.IsNullOrEmpty(t.Job.Url);
+            if (!isDirectUrlTask && string.IsNullOrEmpty(p.Fid))
                 return null;
             if (p.FromShare
                 && (string.IsNullOrEmpty(p.Token) || string.IsNullOrEmpty(p.PwdId)
@@ -13087,6 +13310,17 @@ namespace GeZi
                                     .ConfigureAwait(true);
                             }
                         }
+                        else if (!p.FromShare && string.IsNullOrEmpty(p.Fid)
+                                 && !string.IsNullOrEmpty(p.Url))
+                        {
+                            // 【2026-12-14】GitHub 直链任务续传：Fid 为空，Url 就是完整
+                            // 直链（gh-proxy 镜像），没有取链接口可调用。直接沿用 Url ——
+                            // .qmeta 的分片进度会被下载器读回，只补下尾部，不重头下。
+                            // 通道轮换由 SegmentedDownloader 内部按 URL 特征自动处理。
+                            url = p.Url;
+                            Log("[" + p.Name + "] 直链任务续传：直接使用保存的直链"
+                                + "（分片进度保留，只补未完成部分）。");
+                        }
                         else
                         {
                             // 我的网盘：fid 失效（文件被删）时，同样回退到分享源文件。
@@ -13220,15 +13454,21 @@ namespace GeZi
                     {
                         // 去重：任务页里可能已经有一条同路径的行 ——
                         //   · "上次恢复出来的占位行"（Dormant）：续传成功后要把它换掉；
-                        //   · "失败/取消的老行"：也会被新的续传行取代，不能并存两行。
+                        //   · "失败/取消的老行"：也会被新的续传行取代，不能并存两行；
+                        //   · "误判成功的旧完成行"（Completed）：GitHub 文件重下时，旧行
+                        //     显示"完成 100%"，不换掉就会和新续传行并存两条（下载中+完成）。
                         // 判据：同一 Dest，且那一行**没有在真正下载**。
+                        //   ⚠️ Completed 纳入是安全的：本判据只在此续传入队点生效，且已按
+                        //   Dest（文件标识）匹配；用户主动重下同一文件走 UniquePath 另存，
+                        //   不经过这里，不会误删用户故意保留的完成记录。
                         var stale = _tasks.FirstOrDefault(x => x.Job != null
                             && string.Equals(x.Job.Dest, job.Dest, StringComparison.OrdinalIgnoreCase)
                             && (x.Dormant
                                 || x.State == JobState.Failed
                                 || x.State == JobState.Cancelled
                                 || x.State == JobState.Paused
-                                || x.State == JobState.Queued));
+                                || x.State == JobState.Queued
+                                || x.State == JobState.Completed));
                         if (stale != null)
                         {
                             Log("[诊断·续传] 移除旧行: " + (stale.Name ?? "?")

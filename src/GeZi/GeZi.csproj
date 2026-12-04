@@ -156,8 +156,24 @@
                     · 容忍折行/空白、省略 padding、URL-safe 字母表、末尾带说明文字，
                       也认"装着 base64 的 .txt 文件拖进识别窗口"；
                     · 不是图片数据时说明真实原因（"这不是图片"而不是"图片解析失败"）；
-                    · 纯 base64 用图片魔数（iVBORw0KGgo 等）判定，普通长文本不会误判。 -->
-    <Version>2.9.1</Version>
+                     · 纯 base64 用图片魔数（iVBORw0KGgo 等）判定，普通长文本不会误判。
+            2.9.2：① 新增 GitHub 仓库浏览与源码/Release 下载（复用 YunX 方案）：
+                     · 贴 repo 链接铺「代码 / Releases」两入口，单层 tree 浏览源码目录；
+                     · 源码文件(raw 直链)/整仓 ZIP(codeload)/release 自动生成的 Source code
+                       (zip/tar.gz) 都能下载，走 gh-proxy 镜像 + 原链回退；
+                     · README 展示（轻量格式化文字 + 可拖拽高度并记忆）；
+                     · GitHub 作为第三种浏览模式可记忆恢复，重启回到上次仓库并回填输入框；
+                     · 历史记录按仓库主地址去重，release 子路径不再重复占一条。
+                  ② 下载引擎两处硬伤（对齐 Gopeed tail.slow）：
+                     · 进度账本虚高：新增收尾三方对账（目标长度/合并线程/分片账本），
+                       区分「没合并完」→重跑合并排空、「没下完」→校准账本补缺口，
+                       绝不 ClearPartial 白丢已下数据（实测 302MB 缺口一次补回）；
+                     · 尾部判据：bps<=0 直接判慢、慢重连下限 128KB→32KB，
+                       日志节流（首条详细 + 每 10 条汇总）。
+                  ③ 取链失败诊断（issue #5）：接口 code=0 但无 download_url 时，
+                     把真实原因（需要会员/文件被风控/需登录/code）透传到日志与可见提示，
+                     不再笼统显示「分享者关闭直链或游客额度限制」。 -->
+    <Version>2.9.2</Version>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <StartupObject>GeZi.App</StartupObject>
     <!-- 【2026-10-03】应用图标：exe 文件图标 + 任务栏/Alt-Tab 图标。
@@ -179,6 +195,18 @@
          因为 WPF 对 .ico 的解码只会取第一帧（16x16），放大到 28px 会糊。 -->
     <Resource Include="Resources\app.ico" />
     <Resource Include="Resources\app-logo.png" />
+    <!-- 【2026-11-21】资源搜索页平台芯片图标：复刻文析 assets/icons，
+         按平台 id 命名（文件在 Resources\PlatformIcons\）。 -->
+    <Resource Include="Resources\PlatformIcons\115.png" />
+    <Resource Include="Resources\PlatformIcons\123.png" />
+    <Resource Include="Resources\PlatformIcons\ali.png" />
+    <Resource Include="Resources\PlatformIcons\baidu.png" />
+    <Resource Include="Resources\PlatformIcons\github.png" />
+    <Resource Include="Resources\PlatformIcons\pikpak.png" />
+    <Resource Include="Resources\PlatformIcons\quark.png" />
+    <Resource Include="Resources\PlatformIcons\tianyi.png" />
+    <Resource Include="Resources\PlatformIcons\uc.png" />
+    <Resource Include="Resources\PlatformIcons\xunlei.png" />
     <!-- 赞赏码（2026-10-09 用户提供的新图：「躬行小舟」的赞赏码，
          取代原来从 Flet 版 APP_REWARD_LG_B64 解出来的那份） -->
     <Resource Include="Resources\reward-xiaozhou.png" />

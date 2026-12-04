@@ -591,6 +591,10 @@
                                     * 让它吃掉剩余空间，空状态也能在正中间居中。
                                 -->
                                 <RowDefinition Height="*"/>
+                                <!-- 【2026-12-14】GitHub README 区：默认 Collapsed，
+                                     解析到 GitHub 仓库且有 README 时才显示（Auto 高度，
+                                     内部文本区固定 180px 可滚动）。 -->
+                                <RowDefinition Height="Auto"/>
                             </Grid.RowDefinitions>
                             <Grid Grid.Row="0" Margin="0,0,0,8">
                                 <Grid.ColumnDefinitions>
@@ -1044,6 +1048,67 @@
                                                HorizontalAlignment="Center" Margin="0,2,0,10"
                                                Foreground="{DynamicResource TextTertiaryBrush}"
                                                FontSize="11.5"/>
+                                </Grid>
+                            </Border>
+
+                            <!-- 【2026-12-14】GitHub 仓库 README（YunX loadGitHubRoot 同款：
+                                 解析仓库后异步拉 README.md，纯文本展示原文；无 README 时
+                                 整块 Collapsed，不占高度。折叠按钮默认展开。
+                                 【2026-12-03 用户要求】「readme 展示 应该和下载页的运行日志一样，
+                                 可以上下调整高度，现在是固定的 并且记忆」→ 正文高度改成
+                                 可由上方 GridSplitter 拖拽，拖完写回 Settings.GhReadmeHeight。 -->
+                            <Border x:Name="GhReadmePanel" Grid.Row="2" Style="{StaticResource Card}"
+                                    Padding="0" Margin="0,10,0,0" Visibility="Collapsed">
+                                <Grid>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto"/>
+                                        <!-- 拖拽条：鼠标上下拖动调整 README 区高度 -->
+                                        <RowDefinition Height="6"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+                                    <!-- 标题行：README.md · owner/repo + 折叠按钮 -->
+                                    <Grid Grid.Row="0" Margin="14,10,14,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock x:Name="GhReadmeTitle" Text="README.md"
+                                                   Style="{StaticResource SectionLabel}"
+                                                   VerticalAlignment="Center"/>
+                                        <Button x:Name="GhReadmeToggle" Grid.Column="1"
+                                                Click="OnGhReadmeToggle"
+                                                Style="{StaticResource ToolButton}"
+                                                ToolTip="收起/展开 README"
+                                                Padding="8,2">
+                                            <TextBlock x:Name="GhReadmeToggleText" Text="收起"
+                                                       FontSize="11"
+                                                       Foreground="{DynamicResource TextSecondaryBrush}"/>
+                                        </Button>
+                                    </Grid>
+                                    <!-- 拖拽条本体（6px，悬停变手型，提示可上下拖） -->
+                                    <GridSplitter x:Name="GhReadmeSplitter" Grid.Row="1"
+                                                  Height="6" HorizontalAlignment="Stretch"
+                                                  VerticalAlignment="Center"
+                                                  Background="Transparent"
+                                                  ResizeDirection="Rows"
+                                                  ResizeBehavior="PreviousAndNext"
+                                                  Cursor="SizeNS"
+                                                  ToolTip="上下拖动可调整 README 高度（会自动记住）"
+                                                  DragCompleted="OnGhReadmeSplitterDragCompleted"
+                                                  Visibility="Collapsed"/>
+                                    <!-- 正文：纯文本只读，最多 5000 字符；高度由拖拽条控制 -->
+                                    <TextBox x:Name="GhReadmeText" Grid.Row="2"
+                                             IsReadOnly="True" IsReadOnlyCaretVisible="True"
+                                             TextWrapping="Wrap" AcceptsReturn="True"
+                                             FontFamily="Consolas, Microsoft YaHei UI"
+                                             FontSize="12"
+                                             Foreground="{DynamicResource TextSecondaryBrush}"
+                                             Background="Transparent"
+                                             BorderThickness="0"
+                                             Padding="14,0,14,12"
+                                             Height="180"
+                                             VerticalScrollBarVisibility="Auto"
+                                             HorizontalScrollBarVisibility="Disabled"/>
                                 </Grid>
                             </Border>
                         </Grid>
@@ -2558,28 +2623,27 @@
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
 
-                        <!-- ① 标题 + 搜索框 -->
-                        <Grid Grid.Row="0" Margin="0,0,0,14">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="Auto"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-
-                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,24,0">
-                                <TextBlock Text="资源搜索"
-                                           FontSize="22" FontWeight="SemiBold"
-                                           Foreground="{DynamicResource TextPrimaryBrush}"/>
-                                <TextBlock Text="课程 · 电子书 · 软件 · 更多分享"
-                                           FontSize="11.5" Margin="0,3,0,0"
+                        <!-- ① 标题 + 搜索框（2026-11-26 复刻 wenxi：标题独立一行，
+                             搜索框整行铺开、更大圆角、右侧实心圆角按钮，下方"最近搜索"快捷标签） -->
+                        <StackPanel Grid.Row="0" Margin="0,0,0,16">
+                            <!-- 标题行：大标题 + 副标题 -->
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,0,16">
+                                <TextBlock FontSize="28" FontWeight="Bold"
+                                           Foreground="{DynamicResource TextPrimaryBrush}">
+                                    <Run Text="网盘"/><Run Text="搜索" Foreground="{DynamicResource PrimaryBrush}"/>
+                                </TextBlock>
+                                <TextBlock Text="发现好资源，搜索更简单"
+                                           FontSize="13" Margin="14,0,0,0"
+                                           VerticalAlignment="Bottom" Padding="0,0,0,4"
                                            Foreground="{DynamicResource TextTertiaryBrush}"/>
                             </StackPanel>
 
-                            <!-- 搜索框：圆角输入 + 右侧按钮，与整站输入框同一套描边 -->
-                            <Border Grid.Column="1" CornerRadius="22" Height="44"
+                            <!-- 搜索框：整行铺开的胶囊输入 + 右侧圆角实心按钮
+                                 （对齐 wenxi ResourceSearchBar：圆角24、按钮72×48、放大镜20、hint14） -->
+                            <Border CornerRadius="26" Height="52"
                                     Background="{DynamicResource SurfaceBrush}"
                                     BorderBrush="{DynamicResource BorderBrushStrong}"
-                                    BorderThickness="1"
-                                    VerticalAlignment="Center">
+                                    BorderThickness="1" Padding="5">
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto"/>
@@ -2589,8 +2653,8 @@
                                     </Grid.ColumnDefinitions>
 
                                     <Path Grid.Column="0" Data="{StaticResource IconSearch}"
-                                          Stretch="Uniform" Width="16" Height="16"
-                                          Margin="16,0,0,0" VerticalAlignment="Center"
+                                          Stretch="Uniform" Width="20" Height="20"
+                                          Margin="18,0,4,0" VerticalAlignment="Center"
                                           Stroke="{DynamicResource TextTertiaryBrush}"
                                           StrokeThickness="2"
                                           StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
@@ -2599,23 +2663,22 @@
                                              TextChanged="OnResSearchTextChanged"
                                              KeyDown="OnResSearchKeyDown"
                                              BorderThickness="0" Background="Transparent"
-                                             Padding="10,0,6,0"
+                                             Padding="8,0,6,0"
                                              VerticalContentAlignment="Center"
-                                             FontSize="13.5"
+                                             FontSize="15"
                                              AutomationProperties.Name="资源搜索框"
                                              CaretBrush="{DynamicResource PrimaryBrush}"
-                                             ToolTip="输入关键词后回车搜索（当前为演示数据）"/>
+                                             ToolTip="搜索资源名称或关键词"/>
 
-                                    <!-- 清空按钮：有内容才显示，由 OnResSearchTextChanged 控制 -->
                                     <Button x:Name="ResSearchClearBtn" Grid.Column="2"
                                             Click="OnResSearchClear"
                                             Visibility="Collapsed"
                                             Style="{StaticResource IconGhostButton}"
-                                            Width="26" Height="26" Margin="0,0,4,0"
+                                            Width="30" Height="30" Margin="0,0,4,0"
                                             AutomationProperties.Name="清空搜索"
                                             ToolTip="清空">
                                         <Path Data="{StaticResource IconClose}" Stretch="Uniform"
-                                              Width="10" Height="10"
+                                              Width="11" Height="11"
                                               Stroke="{DynamicResource TextTertiaryBrush}"
                                               StrokeThickness="2"
                                               StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
@@ -2623,35 +2686,244 @@
 
                                     <Button x:Name="ResSearchBtn" Grid.Column="3"
                                             Click="OnResSearchClick"
-                                            Content="搜索"
-                                            Margin="4,4,4,4" Padding="22,0"
+                                            Content="搜索" Width="76" Height="42"
+                                            Margin="4,0,4,0" Padding="0" FontSize="14" FontWeight="SemiBold"
                                             Style="{StaticResource PrimaryButton}"
                                             AutomationProperties.Name="开始搜索"/>
                                 </Grid>
                             </Border>
+
+                            <!-- 最近搜索快捷标签（wenxi 风格）：点击即搜 -->
+                            <StackPanel Orientation="Horizontal" Margin="2,12,0,0">
+                                <TextBlock Text="最近搜索" FontSize="11.5" Margin="0,0,12,0"
+                                           VerticalAlignment="Center"
+                                           Foreground="{DynamicResource TextTertiaryBrush}"/>
+                                <Button Content="小说" Click="OnResQuickSearch" FontSize="11.5"
+                                        Padding="12,5" Margin="0,0,8,0" Cursor="Hand"
+                                        Style="{StaticResource ToolButton}"/>
+                                <Button Content="安卓" Click="OnResQuickSearch" FontSize="11.5"
+                                        Padding="12,5" Margin="0,0,8,0" Cursor="Hand"
+                                        Style="{StaticResource ToolButton}"/>
+                                <Button Content="游戏" Click="OnResQuickSearch" FontSize="11.5"
+                                        Padding="12,5" Margin="0,0,8,0" Cursor="Hand"
+                                        Style="{StaticResource ToolButton}"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <!-- ⓪ 默认推荐区（2026-11-26 接文析 catalog）：未搜索时展示，
+                             搜索时整块隐藏。覆盖 Row1~Row3，与搜索结果互斥。
+                             每个分类一条横向卡片带（封面 + 标题 + 平台），点击卡片直达解析。 -->
+                        <Grid x:Name="ResRecommendPanel" Grid.Row="1" Grid.RowSpan="3"
+                              Panel.ZIndex="10" Visibility="Visible">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <StackPanel>
+
+                                    <!-- 分类一：游戏资源 -->
+                                    <TextBlock x:Name="ResRecCat1Title" Text="热门推荐"
+                                               FontSize="15" FontWeight="SemiBold"
+                                               Margin="0,0,0,10"
+                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <ItemsControl x:Name="ResRecList1" Margin="0,0,0,18">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <WrapPanel Orientation="Horizontal"/>
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Button Click="OnResRecommendClick" Cursor="Hand"
+                                                        Width="150" Margin="0,0,12,12" Padding="0"
+                                                        HorizontalContentAlignment="Stretch"
+                                                        VerticalContentAlignment="Stretch"
+                                                        Background="Transparent" BorderThickness="0"
+                                                        ToolTip="点此解析该资源">
+                                                    <Button.Template>
+                                                        <ControlTemplate TargetType="Button">
+                                                            <Border x:Name="RecCardBd" CornerRadius="10"
+                                                                    Background="{DynamicResource SurfaceBrush}"
+                                                                    BorderBrush="{DynamicResource BorderBrushStrong}"
+                                                                    BorderThickness="1" Padding="0"
+                                                                    ClipToBounds="True">
+                                                                <StackPanel>
+                                                                    <Border Height="84" Background="{DynamicResource SurfaceSunkenBrush}"
+                                                                            ClipToBounds="True">
+                                                                        <Grid>
+                                                                            <Image Source="{Binding Cover}" Stretch="UniformToFill"/>
+                                                                            <TextBlock Text="{Binding PlatformText}"
+                                                                                       FontSize="10" Margin="6,5"
+                                                                                       HorizontalAlignment="Left"
+                                                                                       VerticalAlignment="Top"
+                                                                                       Foreground="#FFFFFF">
+                                                                                <TextBlock.Background>
+                                                                                    <SolidColorBrush Color="#000000" Opacity="0.55"/>
+                                                                                </TextBlock.Background>
+                                                                            </TextBlock>
+                                                                        </Grid>
+                                                                    </Border>
+                                                                    <TextBlock Text="{Binding Title}" FontSize="12"
+                                                                               FontWeight="SemiBold" Margin="9,7,9,2"
+                                                                               MaxHeight="32" TextWrapping="Wrap"
+                                                                               TextTrimming="CharacterEllipsis"
+                                                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                                                    <TextBlock Text="{Binding Desc}" FontSize="10.5"
+                                                                               Margin="9,0,9,9" MaxHeight="28"
+                                                                               TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                                                               Foreground="{DynamicResource TextTertiaryBrush}"/>
+                                                                </StackPanel>
+                                                            </Border>
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="RecCardBd" Property="BorderBrush"
+                                                                            Value="{DynamicResource PrimaryBrush}"/>
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Button.Template>
+                                                </Button>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+
+                                    <!-- 分类二：软件资源 -->
+                                    <TextBlock x:Name="ResRecCat2Title" Text="软件资源"
+                                               FontSize="15" FontWeight="SemiBold"
+                                               Margin="0,0,0,10"
+                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                    <ItemsControl x:Name="ResRecList2" Margin="0,0,0,10">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <WrapPanel Orientation="Horizontal"/>
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Button Click="OnResRecommendClick" Cursor="Hand"
+                                                        Width="150" Margin="0,0,12,12" Padding="0"
+                                                        HorizontalContentAlignment="Stretch"
+                                                        VerticalContentAlignment="Stretch"
+                                                        Background="Transparent" BorderThickness="0"
+                                                        ToolTip="点此解析该资源">
+                                                    <Button.Template>
+                                                        <ControlTemplate TargetType="Button">
+                                                            <Border x:Name="RecCardBd2" CornerRadius="10"
+                                                                    Background="{DynamicResource SurfaceBrush}"
+                                                                    BorderBrush="{DynamicResource BorderBrushStrong}"
+                                                                    BorderThickness="1" Padding="0" ClipToBounds="True">
+                                                                <StackPanel>
+                                                                    <Border Height="84" Background="{DynamicResource SurfaceSunkenBrush}" ClipToBounds="True">
+                                                                        <Grid>
+                                                                            <Image Source="{Binding Cover}" Stretch="UniformToFill"/>
+                                                                            <TextBlock Text="{Binding PlatformText}" FontSize="10" Margin="6,5"
+                                                                                       HorizontalAlignment="Left" VerticalAlignment="Top"
+                                                                                       Foreground="#FFFFFF">
+                                                                                <TextBlock.Background>
+                                                                                    <SolidColorBrush Color="#000000" Opacity="0.55"/>
+                                                                                </TextBlock.Background>
+                                                                            </TextBlock>
+                                                                        </Grid>
+                                                                    </Border>
+                                                                    <TextBlock Text="{Binding Title}" FontSize="12" FontWeight="SemiBold"
+                                                                               Margin="9,7,9,2" MaxHeight="32" TextWrapping="Wrap"
+                                                                               TextTrimming="CharacterEllipsis"
+                                                                               Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                                                    <TextBlock Text="{Binding Desc}" FontSize="10.5" Margin="9,0,9,9"
+                                                                               MaxHeight="28" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                                                               Foreground="{DynamicResource TextTertiaryBrush}"/>
+                                                                </StackPanel>
+                                                            </Border>
+                                                            <ControlTemplate.Triggers>
+                                                                <Trigger Property="IsMouseOver" Value="True">
+                                                                    <Setter TargetName="RecCardBd2" Property="BorderBrush"
+                                                                            Value="{DynamicResource PrimaryBrush}"/>
+                                                                </Trigger>
+                                                            </ControlTemplate.Triggers>
+                                                        </ControlTemplate>
+                                                    </Button.Template>
+                                                </Button>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+
+                                </StackPanel>
+                            </ScrollViewer>
                         </Grid>
 
-                        <!-- ② 平台页签（只有夸克与 UC —— 本项目只接这两家） -->
-                        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,10">
-                            <RadioButton x:Name="ResPlatAll" Content="全部"
-                                         GroupName="ResPlat"
-                                         Style="{StaticResource SegmentedRadio}"
-                                         IsChecked="True"
-                                         Click="OnResPlatformChanged"
-                                         Tag="all"
-                                         Margin="0,0,6,0"/>
-                            <RadioButton x:Name="ResPlatQuark" Content="夸克"
-                                         GroupName="ResPlat"
-                                         Style="{StaticResource SegmentedRadio}"
-                                         Click="OnResPlatformChanged"
-                                         Tag="quark"
-                                         Margin="0,0,6,0"/>
-                            <RadioButton x:Name="ResPlatUc" Content="UC"
-                                         GroupName="ResPlat"
-                                         Style="{StaticResource SegmentedRadio}"
-                                         Click="OnResPlatformChanged"
-                                         Tag="uc"/>
-                        </StackPanel>
+                        <!-- ② 平台芯片（2026-11-21 复刻文析）：水平列表 + 平台图标 + 命中数字。
+                             数量来自当前搜索结果按平台本地统计，只显示有结果的平台；
+                             选中态/未选中态与文析一致（选中实心主色，未选描边）。 -->
+                        <ScrollViewer Grid.Row="1" Margin="0,0,0,10"
+                                      HorizontalScrollBarVisibility="Auto"
+                                      VerticalScrollBarVisibility="Disabled">
+                            <ItemsControl x:Name="ResPlatformChips">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <StackPanel Orientation="Horizontal"/>
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Button Click="OnResPlatformChipClick"
+                                                CommandParameter="{Binding PlatformId}"
+                                                Cursor="Hand"
+                                                Margin="0,0,6,0" Padding="10,5"
+                                                BorderThickness="1"
+                                                AutomationProperties.Name="{Binding Label}">
+                                            <Button.Style>
+                                                <Style TargetType="Button">
+                                                    <Setter Property="Background" Value="Transparent"/>
+                                                    <Setter Property="Foreground" Value="{DynamicResource TextSecondaryBrush}"/>
+                                                    <Setter Property="BorderBrush" Value="{DynamicResource BorderBrushStrong}"/>
+                                                    <Setter Property="Template">
+                                                        <Setter.Value>
+                                                            <ControlTemplate TargetType="Button">
+                                                                <Border x:Name="Bd" CornerRadius="15"
+                                                                        Background="{TemplateBinding Background}"
+                                                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                                                        BorderThickness="{TemplateBinding BorderThickness}"
+                                                                        Padding="{TemplateBinding Padding}">
+                                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                        <Image Source="{Binding Icon}" Width="16" Height="16"
+                                                                               Margin="0,0,5,0" Stretch="Uniform">
+                                                                            <Image.Style>
+                                                                                <Style TargetType="Image">
+                                                                                    <Style.Triggers>
+                                                                                        <DataTrigger Binding="{Binding Icon}" Value="{x:Null}">
+                                                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                                                        </DataTrigger>
+                                                                                    </Style.Triggers>
+                                                                                </Style>
+                                                                            </Image.Style>
+                                                                        </Image>
+                                                                        <TextBlock Text="{Binding Label}" VerticalAlignment="Center"
+                                                                                   Foreground="{TemplateBinding Foreground}"/>
+                                                                        <TextBlock Text="{Binding CountText}" VerticalAlignment="Center"
+                                                                                   Margin="5,0,0,0" FontSize="11"
+                                                                                   Foreground="{TemplateBinding Foreground}" Opacity="0.8"/>
+                                                                    </StackPanel>
+                                                                </Border>
+                                                                <ControlTemplate.Triggers>
+                                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                                        <Setter TargetName="Bd" Property="BorderBrush"
+                                                                                Value="{DynamicResource PrimaryBrush}"/>
+                                                                    </Trigger>
+                                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                                        <Setter TargetName="Bd" Property="Background"
+                                                                                Value="{DynamicResource PrimaryBrush}"/>
+                                                                        <Setter TargetName="Bd" Property="BorderBrush"
+                                                                                Value="{DynamicResource PrimaryBrush}"/>
+                                                                        <Setter Property="Foreground" Value="#FFFFFFFF"/>
+                                                                    </DataTrigger>
+                                                                </ControlTemplate.Triggers>
+                                                            </ControlTemplate>
+                                                        </Setter.Value>
+                                                    </Setter>
+                                                </Style>
+                                            </Button.Style>
+                                        </Button>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
 
                         <!-- ③ 结果工具条 -->
                         <Grid Grid.Row="2" Margin="0,0,0,4">

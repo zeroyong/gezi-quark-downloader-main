@@ -963,7 +963,11 @@ namespace GeZi.Core.Api
             if (best != null)
                 return best;
             if (lastRes != null)
-                return ParseDownloadData(Get(AsDict(lastRes), "data"));
+            {
+                var fallback = ParseDownloadData(Get(AsDict(lastRes), "data"));
+                FillErrorReasonFromLastError(fallback, lastErr);
+                return fallback;
+            }
             throw new QuarkApiException(lastErr?.Message ?? "获取直链失败",
                 lastErr?.Code, lastErr?.Status, lastErr?.HttpStatus);
         }
@@ -1058,7 +1062,11 @@ namespace GeZi.Core.Api
             if (best != null)
                 return best;
             if (lastRes != null)
-                return ParseDownloadData(Get(AsDict(lastRes), "data"));
+            {
+                var fallback = ParseDownloadData(Get(AsDict(lastRes), "data"));
+                FillErrorReasonFromLastError(fallback, lastErr);
+                return fallback;
+            }
             throw new QuarkApiException(lastErr?.Message ?? "获取分享直链失败",
                 lastErr?.Code, lastErr?.Status, lastErr?.HttpStatus);
         }
@@ -1238,15 +1246,70 @@ namespace GeZi.Core.Api
             var it = AsDict(itObj);
             if (it == null)
                 return new DownloadLink();
+            string url = AsString(Get(it, "download_url")) ?? "";
             return new DownloadLink
             {
                 Fid = AsString(Get(it, "fid")) ?? "",
-                DownloadUrl = AsString(Get(it, "download_url")) ?? "",
+                DownloadUrl = url,
                 // 网盘返回的 file_name 可能是 HTML 实体（实测 &amp;#39; 这种），
                 // 不解码会让非法字符进入磁盘路径 → 建目录直接失败。见 FileNameSanitizer。
                 Name = FileNameSanitizer.CleanFileName(AsString(Get(it, "file_name")) ?? ""),
                 Size = AsLong(Get(it, "size")),
+                // 没 URL 时把 API 项里的真实原因透传出来（issue #5 根因修复）。
+                ErrorReason = string.IsNullOrEmpty(url) ? ExtractErrorReason(it) : null,
             };
+        }
+
+        /// <summary>
+        /// 从取直链接口的单个 data 项里提取「为什么没有 download_url」的真实原因。
+        /// <para>提取顺序：常见文本字段（msg/message/error_msg/reason/tips/desc）→
+        /// 布尔标志（need_vip/is_vip/risk_control/need_login）→ 非 0 的 code。
+        /// 全都没有返回 null（让 UI 用通用兜底）。有 download_url 时无需调用。</para>
+        /// <para>做成 public static 便于纯离线探针直接构造字典验证。</para>
+        /// </summary>
+        public static string ExtractErrorReason(object itemObj)
+        {
+            var it = AsDict(itemObj);
+            if (it == null) return null;
+
+            // ① 服务端给的具体描述字段（最具体，优先）
+            string[] textKeys = { "msg", "message", "error_msg", "reason", "tips", "desc" };
+            foreach (string k in textKeys)
+            {
+                string v = AsString(Get(it, k));
+                if (!string.IsNullOrWhiteSpace(v)) return v.Trim();
+            }
+
+            // ② 布尔标志 → 中文原因（字段为 true 时）
+            if (AsBool(Get(it, "need_vip")) || AsBool(Get(it, "is_vip"))) return "需要会员";
+            if (AsBool(Get(it, "risk_control"))) return "文件被风控";
+            if (AsBool(Get(it, "need_login"))) return "需要登录";
+
+            // ③ 非 0 的业务错误码
+            object codeObj = Get(it, "code");
+            if (codeObj != null)
+            {
+                string code = AsStringOrNumber(codeObj);
+                if (!string.IsNullOrEmpty(code) && code != "0") return "code=" + code;
+            }
+
+            return null;
+        }
+
+        /// <summary>
+        /// 兜底场景（API code==0 但没链接）下，把前一轮入口抛出的真实错误 lastErr 透传出来：
+        /// 仅当整批结果**全部无 URL**时，给每个无 URL 项补上 ErrorReason（已提取到更具体原因的保留）。
+        /// </summary>
+        private static void FillErrorReasonFromLastError(List<DownloadLink> list, QuarkApiException lastErr)
+        {
+            if (list == null || list.Count == 0 || lastErr == null || string.IsNullOrEmpty(lastErr.Message))
+                return;
+            // 只要有一条能用就不算"全都没链接"，不污染正常结果。
+            foreach (var l in list)
+                if (!string.IsNullOrEmpty(l.DownloadUrl)) return;
+            foreach (var l in list)
+                if (l != null && string.IsNullOrEmpty(l.ErrorReason))
+                    l.ErrorReason = lastErr.Message;
         }
 
         private static object Deserialize(string json)

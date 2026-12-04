@@ -26,6 +26,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
+using GeZi.Core.GitHub;
 using GeZi.Core.Support;
 
 namespace GeZi.Core.Download
@@ -114,6 +115,58 @@ namespace GeZi.Core.Download
         /// 由 UI 层提供，因为它才知道这个文件对应的 fid / token / 分享上下文。
         /// </summary>
         public Func<CancellationToken, Task<string>> LinkRefresher { get; set; }
+
+        // ==================== 【2026-12-14】GitHub 通道轮换（借鉴 YunX fallbackUrl） ====================
+        //
+        // 【背景】用户实测 GitHub 221MB 下载卡在最后 0.04MB（99.9%），根因是 gh-proxy 镜像
+        // 单通道被 CDN 限到 ~1.5MB/s 并挂住收尾。YunX 的做法是给 GitHub 任务配
+        // 「镜像 ↔ 原始直链」双通道，收尾停滞时轮换；GeZi 原有 LinkRefresher 只对网盘
+        // 任务挂了回调，GitHub 任务为 null → 主循环 :1601 直接 break，换通道这条路不存在。
+        //
+        // 【方案】在下载器内部按 URL 特征识别 GitHub 任务，内置镜像↔原始直链轮换：
+        // 不需要 UI 传回调，重试/续传任务自动生效；只换 URL，绝不动分片与 .qmeta。
+
+        /// <summary>本次任务是否已轮换过通道（同一通道反复横跳没有意义）。</summary>
+        private bool _githubChannelRotated;
+
+        /// <summary>URL 是不是 GitHub 下载通道（gh-proxy 镜像 或 原始 GitHub 直链）。</summary>
+        private static bool IsGitHubChannel(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return false;
+            return url.IndexOf("github.com", StringComparison.OrdinalIgnoreCase) >= 0
+                || url.IndexOf("gh-proxy", StringComparison.OrdinalIgnoreCase) >= 0
+                || url.IndexOf("githubusercontent.com", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        /// <summary>
+        /// 轮换到另一条 GitHub 通道：镜像 ↔ 原始直链。
+        /// <para>镜像 URL = prefix + 原始直链（GitHubUrlBuilder.MirrorUrl），
+        /// 所以剥掉前缀即是原始直链；当前已是原始直链则改走默认镜像。</para>
+        /// 返回 null = 不是 GitHub 任务或已轮换过（调用方按原链接处理）。
+        /// </summary>
+        private string RotateGitHubChannel(string currentUrl)
+        {
+            if (!IsGitHubChannel(currentUrl) || _githubChannelRotated) return null;
+            string next = null;
+            string prefix = GitHubUrlBuilder.DefaultMirrorPrefix;
+            if (currentUrl.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                next = currentUrl.Substring(prefix.Length);   // 镜像 → 原始直链
+            }
+            else if (currentUrl.IndexOf("github", StringComparison.OrdinalIgnoreCase) >= 0
+                     || currentUrl.IndexOf("gh-proxy", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                // 原始直链 → 镜像（用默认前缀；用户自定义前缀的镜像也能被上面的 StartsWith 剥回原始）
+                next = GitHubUrlBuilder.MirrorUrl(currentUrl);
+            }
+            if (string.IsNullOrEmpty(next) || string.Equals(next, currentUrl, StringComparison.Ordinal))
+                return null;
+            _githubChannelRotated = true;
+            Log?.Invoke("[GitHub通道] 收尾/校验未通过，已从 " + (currentUrl.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? "镜像" : "原始直链")
+                + " 轮换到 " + (next.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? "镜像" : "原始直链")
+                + "（已下载分片与进度全部保留）。");
+            return next;
+        }
 
         /// <summary>
         /// 【免转存专用】为 true 时，失败文案**不再承诺"可续传"**。
@@ -313,10 +366,12 @@ namespace GeZi.Core.Download
         private const int SlowReconnectMaxPerPart = 3;
 
         /// <summary>
-        /// 剩余量低于此值就不再因慢读掐断重连（2026-11-15 新增，对齐 YunX
-        /// PREEMPT_MIN_REMAIN=128KB）：重连的握手+TLS 成本比"慢悠悠读完这一小段"更高。
+        /// 剩余量低于此值就不再因慢读掐断重连（2026-12-14 从 128KB 降到 32KB，
+        /// 对齐 Gopeed tailMinRangeSize=16KB×2）：收尾期剩几十 KB 但很慢的片，
+        /// 原 128KB 门槛把它挡在重连之外，既不被互助也不被重连，只能磨到完。
+        /// 32KB 仍覆盖"重连握手成本 > 慢读完剩余"的边界，再低就不划算。
         /// </summary>
-        private const long SlowReconnectMinRemainBytes = 128 * 1024;
+        private const long SlowReconnectMinRemainBytes = 32 * 1024;
 
         /// <summary>
         /// 真实并发天花板。用户选的档位可以很高，但物理上"同时开着的连接数"
@@ -796,14 +851,23 @@ namespace GeZi.Core.Download
                     if (bps >= 0)
                     {
                         double etaSec = bps > 1 ? left / bps : double.MaxValue;
-                        if (etaSec > HelpEtaSeconds) worthHelping = true;
+                        // 【2026-12-14 对齐 Gopeed tail.slow】speed<=0 直接判慢（不靠 ETA）。
+                        if (bps <= 1 || etaSec > HelpEtaSeconds) worthHelping = true;
                     }
                     else
                     {
-                        // 还没攒够采样（刚接手）→ 退回旧的时间判据兜底
+                        // 🚨【2026-12-14 修·"曾经快现在 1B/s 不被判慢"漏洞】
+                        // gopeed tail.slow() 的注释："Include a recent stall instead of
+                        // trusting an older fast sample forever"——bps<0 表示最近窗口
+                        // **没有新字节**（stall 或采样不足），此时不该退回"3 秒无写入"
+                        // 旧判据（慢连接每秒写一点点就能绕过），而应在距上次有效写入
+                        // 超过约 1 秒（对齐 tailWarmup/采样窗口）时直接判值得帮。
                         long lastMs = 0;
                         try { lastMs = Volatile.Read(ref partLastMs[i]); } catch { }
-                        if (lastMs > 0 && nowMs - lastMs >= HelpSlowIdleMs) worthHelping = true;
+                        if (lastMs > 0 && nowMs - lastMs >= 1000)
+                            worthHelping = true;                       // 最近窗口零写入 → 直接判慢
+                        else if (lastMs > 0 && nowMs - lastMs >= HelpSlowIdleMs)
+                            worthHelping = true;                       // 兜底旧判据
                     }
                 }
                 if (!worthHelping) continue;
@@ -842,9 +906,17 @@ namespace GeZi.Core.Download
                 int newIdx = plan.Parts.Count - 1;
                 queue.Enqueue(newIdx);
 
-                Log?.Invoke(string.Format(
-                    "[互助] worker#{0} 接管片{1} 后半段 → 新片{2}[{3}~{4}] {5}（该片原剩 {6}）",
-                    selfIdx, target, newIdx, newS, oldEnd, Fmt(takeBytes), Fmt(remain)));
+                // 【2026-12-14 日志精简】互助可能每秒触发多次，每 5 秒最多打一条。
+                long helpNow = NowMs();
+                long helpPrev = Interlocked.Read(ref _helpLogLastMs);
+                if (helpNow - helpPrev >= 5000
+                    && Interlocked.CompareExchange(ref _helpLogLastMs, helpNow, helpPrev) == helpPrev)
+                {
+                    Log?.Invoke(string.Format(
+                        "[互助] worker#{0} 接管片{1} 后半段 → 新片{2}[{3}~{4}] {5}（该片原剩 {6}）。"
+                        + "后续互助日志每 5 秒汇总一条。",
+                        selfIdx, target, newIdx, newS, oldEnd, Fmt(takeBytes), Fmt(remain)));
+                }
             }
 
             return true;
@@ -1514,6 +1586,15 @@ namespace GeZi.Core.Download
             // 多个任务复用（同一批下载）—— 不清的话，B 任务可能捡到
             // A 任务的直链，轻则 403，重则下到**错误的文件**。
             _prefetchedUrl = null;
+            // 【2026-12-13】自动重下配额同样按任务重置（防跨任务串味）。
+            _redownloadAttempted = false;
+            // 【2026-12-14】GitHub 通道轮换配额按任务重置。
+            _githubChannelRotated = false;
+            // 【2026-12-14】日志节流计数按任务重置。
+            _slowReconnectLogCount = 0;
+            _slowReconnectLastSummaryMs = 0;
+            _helpLogLastMs = 0;
+            lock (_slowAcceptedLoggedParts) _slowAcceptedLoggedParts.Clear();
 
             // 【2026-10-22 诊断】用户实测"取链成功但速度一直是 0"。
             // 这里把**实际会发出去的头**打出来（Cookie 只打长度与键名，不打值），
@@ -1596,10 +1677,25 @@ namespace GeZi.Core.Download
                 bool tailStall = (_lastRemainParts > 0 && _lastRemainParts <= tailLimit)
                     || (_lastRemainBytes > 0 && _lastRemainBytes <= 16L * 1024 * 1024);
 
-                if (LinkRefresher == null || refreshed >= maxRefreshes)
+                // 【2026-12-14】GitHub 通道轮换：收尾停滞时把"镜像↔原始直链"互换一条，
+                // 不依赖 LinkRefresher（GitHub 任务没有取链回调，原来在 :1601 直接 break，
+                // 死在一条被限速的通道上）。轮换只改 URL，.qmeta 与分片原样续传。
+                bool canRotate = IsGitHubChannel(url) && !_githubChannelRotated;
+                if ((LinkRefresher == null && !canRotate) || refreshed >= maxRefreshes)
                     break;
-                if (!IsSignatureExpired(msg) && !tailStall)
+                if (!IsSignatureExpired(msg) && !tailStall && !canRotate)
                     break;
+
+                // GitHub 无回调：优先走内置通道轮换。
+                if (LinkRefresher == null && canRotate)
+                {
+                    string rotated = RotateGitHubChannel(url);
+                    if (rotated == null) break;
+                    url = rotated;
+                    refreshed++;
+                    Log?.Invoke("已轮换 GitHub 下载通道，从断点继续（分片不重下）。");
+                    continue;
+                }
 
                 if (tailStall)
                 {
@@ -1699,6 +1795,287 @@ namespace GeZi.Core.Download
                 msg = msg + "; 兜底" + i + "(" + msg2 + ")";
             }
             return new DownloadResult { Ok = false, Message = msg };
+        }
+
+        // ==================== 【2026-12-13/14】完整性校验失败后的"保分片修复重试" ====================
+
+        /// <summary>
+        /// 本次 DownloadAsync 周期内是否已尝试过一次保分片修复重试（防校验失败→重试→再失败死循环）。
+        /// 与 _prefetchedUrl 一样在 DownloadAsync 入口清零（实例可能被多任务复用）。
+        /// </summary>
+        private bool _redownloadAttempted;
+
+        // ==================== 【2026-12-14】日志节流（用户反馈"重换链接刷屏"） ====================
+        // 这些计数在每个 DownloadAsync 入口清零（实例可能被多任务复用）。
+        /// <summary>全局慢连接重连次数（首条详细日志 + 每 10 条一条汇总）。</summary>
+        private int _slowReconnectLogCount;
+        private long _slowReconnectLastSummaryMs;
+        /// <summary>已打过"接受慢连接"日志的片号（每片只打一次）。</summary>
+        private readonly HashSet<int> _slowAcceptedLoggedParts = new HashSet<int>();
+        /// <summary>互助日志节流：每 5 秒最多一条（互助可能每秒触发多次）。</summary>
+        private long _helpLogLastMs;
+
+        // ==================== 【2026-12-14】账本校准（两套账本：done vs mergedTotal） ====================
+
+        /// <summary>
+        /// 用**目标文件真实长度**校正分片账本 W（契约 §5②）。
+        /// <para>背景：进度条 done=ΣW 是"分片写入账本"，目标文件长度是"合并账本"，
+        /// 两者独立。让片收缩/重复写等路径把 W 灌到 372MB，而合并线程因 pick&lt;0 等
+        /// 只写出 71MB；虚高的 W 让重试以为没缺口，死循环。</para>
+        /// <para>本方法只改 <see cref="PartPlan.W"/> 并 SavePlan —— **绝不删任何分片文件**。
+        /// 区间完全落在 [0, have) 的片保留满 W（已真合并）；覆盖 have 的头部片 W 只认
+        /// 已合并部分（have-S）；更后面的片按分片文件磁盘真实长度保留（缺口留给重下）。</para>
+        /// <returns>校正后实际已合并字节数（≈ have）。</returns>
+        /// </summary>
+        private long ReconcilePartsAgainstTarget(string dest, DownloadPlan plan,
+            long have, string metaPath, string partsDir)
+        {
+            long reconciled = 0;
+            try
+            {
+                if (plan == null || plan.Parts == null) return have;
+                if (have < 0) have = 0;
+                if (plan.Total > 0 && have > plan.Total) have = plan.Total;
+
+                for (int i = 0; i < plan.Parts.Count; i++)
+                {
+                    var p = plan.Parts[i];
+                    long sz = p.E - p.S + 1;
+                    if (sz <= 0) continue;
+
+                    if (p.E < have)
+                    {
+                        // 区间完全落在已合并前缀内（E <= have-1）：真已合并，W 保持满。
+                        p.W = sz;
+                        reconciled += sz;
+                        continue;
+                    }
+                    if (p.S <= have && have <= p.E)
+                    {
+                        // 覆盖 have 的头部片：只承认已合并的那一段，多写的视为待补。
+                        p.W = have - p.S;
+                        if (p.W < 0) p.W = 0;
+                        if (p.W > sz) p.W = sz;
+                        reconciled += p.W;
+                        continue;
+                    }
+                    // 完全在 have 之后：按分片文件磁盘真实长度保留（不删除、不补满）。
+                    long diskLen = 0;
+                    try
+                    {
+                        var fi = new FileInfo(PartPath(partsDir, i));
+                        if (fi.Exists) diskLen = fi.Length;
+                    }
+                    catch { }
+                    if (diskLen > sz) diskLen = sz;
+                    p.W = diskLen;
+                }
+                SavePlan(metaPath, plan);
+                Log?.Invoke(string.Format(
+                    "[账本校准] 目标文件真实 {0}，已把分片 W 校正为真实合并量（未删除任何分片）。",
+                    Fmt(have)));
+            }
+            catch (Exception ex)
+            {
+                Log?.Invoke("[账本校准] 校正失败（已跳过）: " + ex.Message);
+                return have;
+            }
+            return reconciled > 0 ? reconciled : have;
+        }
+
+        /// <summary>
+        /// 收尾三方对账（gopeed 契约 §6 建议2）：
+        /// ① finalLen=目标文件磁盘长度 ② mergedBytes=合并线程已搬字节 ③ Σpart.W=分片实际写盘字节。
+        /// 三者任一与 total 不符即未完成，打差值日志区分"没下完"vs"没合并完"：
+        /// <list type="bullet">
+        /// <item>分片数据够（ΣW≈total）但目标文件短 → **没合并完**：重跑合并排空（不删片、不重下）；</item>
+        /// <item>分片数据也不够（ΣW&lt;total）→ **没下完**：校准账本 + 保分片续传补缺口。</item>
+        /// </list>
+        /// </summary>
+        private async Task<(bool ok, string msg)> ReconcileAndResumeAsync(string url, string dest,
+            long total, long mergedBytes, Dictionary<string, string> headers,
+            IProgress<DownloadProgress> progress, string metaPath, string partsDir,
+            CancellationToken cancel, PauseToken pause)
+        {
+            long finalLen = 0;
+            try { finalLen = new FileInfo(dest).Length; } catch { }
+            DownloadPlan plan = null;
+            try { plan = LoadPlan(metaPath); } catch { }
+            long sumW = 0;
+            if (plan != null && plan.Parts != null)
+                foreach (var p in plan.Parts)
+                    sumW += p.W > 0 ? p.W : 0;
+
+            Log?.Invoke(string.Format(
+                "[三方对账] 目标={0} 合并线程={1} 分片账本={2} 期望={3}（差值：合并 {4}，分片 {5}）",
+                Fmt(finalLen), Fmt(mergedBytes), Fmt(sumW), Fmt(total),
+                Fmt(total - mergedBytes), Fmt(total - sumW)));
+
+            // ---- 情况 A：分片数据够但目标文件短 → 合并没搬完 → 就地重跑合并排空 ----
+            if (sumW >= total - 1024 && finalLen < total)
+            {
+                Log?.Invoke("[三方对账] 分片数据齐全，属于「合并没搬完」：重跑合并排空（不删任何分片）。");
+                long moved = await RunMergeDrainAsync(dest, total, plan, partsDir, cancel).ConfigureAwait(false);
+                long after = 0;
+                try { after = new FileInfo(dest).Length; } catch { }
+                if (after == total)
+                {
+                    Log?.Invoke("[三方对账] 合并排空完成，目标文件已到 " + Fmt(total) + "。");
+                    return (true, "");
+                }
+                // 排空仍未补齐（分片文件可能真缺数据）：校准账本后按"没下完"处理。
+                Log?.Invoke(string.Format("[三方对账] 合并排空后仍差 {0}，按「没下完」续传补缺口。", Fmt(total - after)));
+            }
+
+            // ---- 情况 B：分片本身没下全 → 校准账本 + 保分片续传 ----
+            long reconciled = ReconcilePartsAgainstTarget(dest, plan, finalLen, metaPath, partsDir);
+            Report(progress, reconciled, total, 0, "正在补下缺口");
+            return await RedownloadWholeAsync(url, dest, total, headers, progress, cancel, pause)
+                .ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 重跑合并排空：按区间覆盖（S&lt;=target&lt;=E，同 :4020-4024）定位，
+        /// 把每个分片尚未合并进目标文件的部分 append 上去。绝不删分片文件。
+        /// <returns>本次实际 append 的字节数。</returns>
+        /// </summary>
+        private async Task<long> RunMergeDrainAsync(string dest, long total, DownloadPlan plan,
+            string partsDir, CancellationToken cancel)
+        {
+            long moved = 0;
+            if (plan == null || plan.Parts == null) return moved;
+            try
+            {
+                using (var mfs = new FileStream(dest, FileMode.Append, FileAccess.Write,
+                           FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
+                {
+                    var buf = new byte[1024 * 1024];
+                    // 循环直到一轮没有任何 append（分片文件可能还没最终 flush）。
+                    for (int pass = 0; pass < 8; pass++)
+                    {
+                        long round = 0;
+                        cancel.ThrowIfCancellationRequested();
+                        long target = mfs.Length;
+                        if (target >= total) break;
+
+                        for (int i = 0; i < plan.Parts.Count; i++)
+                        {
+                            var p = plan.Parts[i];
+                            long sz = p.E - p.S + 1;
+                            if (sz <= 0 || p.E < target) continue;  // 完全在已合并前缀内
+                            long inPart = target >= p.S ? target - p.S : 0;
+                            if (inPart >= sz) continue;
+
+                            string pp = PartPath(partsDir, i);
+                            long onDisk = 0;
+                            try { var fi = new FileInfo(pp); if (fi.Exists) onDisk = Math.Min(fi.Length, sz); }
+                            catch { }
+                            if (onDisk <= inPart) continue;
+
+                            using (var pfs = new FileStream(pp, FileMode.Open, FileAccess.Read,
+                                       FileShare.ReadWrite | FileShare.Delete, 1024 * 1024, FileOptions.SequentialScan))
+                            {
+                                pfs.Seek(inPart, SeekOrigin.Begin);
+                                long pending = onDisk - inPart;
+                                while (pending > 0)
+                                {
+                                    int want = (int)Math.Min(buf.Length, pending);
+                                    int n = await pfs.ReadAsync(buf, 0, want).ConfigureAwait(false);
+                                    if (n <= 0) break;
+                                    await mfs.WriteAsync(buf, 0, n).ConfigureAwait(false);
+                                    pending -= n; round += n; moved += n;
+                                    target += n;
+                                    if (target >= total) break;
+                                }
+                            }
+                            if (target >= total) break;
+                        }
+                        await mfs.FlushAsync().ConfigureAwait(false);
+                        if (round <= 0) break;   // 没有新数据可搬，停止
+                    }
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                Log?.Invoke("[三方对账] 合并排空出错: " + ex.Message);
+            }
+            return moved;
+        }
+
+        /// <summary>
+        /// 对"长度已到位"的文件做一次收尾内容校验（防线二/三/四）。
+        /// 返回 null = 校验被关闭或校验器自身故障（调用方按放行处理，绝不因校验器出错弄坏下载）。
+        /// </summary>
+        private async Task<IntegrityChecker.FinalVerdict> VerifyCompleteAsync(
+            string dest, long total, CancellationToken cancel)
+        {
+            if (IntegrityChecker.Level == IntegrityChecker.VerifyLevel.Off) return null;
+            try
+            {
+                return await IntegrityChecker.VerifyFinalFileAsync(
+                    dest, total, IntegrityChecker.Level, m => Log?.Invoke(m), cancel).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                Log?.Invoke("[完整性] 校验过程出错（已跳过，不影响下载结果）: " + ex.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 内容校验失败后的自愈（2026-12-14 架构纠正）。
+        ///
+        /// 🚨🚨【核心红线】绝不删目标文件 / .qmeta / 分片目录！
+        /// 用户明确要求：「之前那个失败任务 你的目标 就是可以继续续传尾部 … 不然之前的都白下了，浪费流量」。
+        /// 221MB 的分片（p000xxx×43）一旦 ClearPartial 就全白下——这是绝对禁止的。
+        ///
+        /// 现在的做法：**保留全部分片与目标文件**，只轮换一次下载通道（GitHub 镜像↔原始直链，
+        /// 见 _githubChannels），然后重新走一次 AttemptAsync —— 它会读回 .qmeta 的已有分片进度，
+        /// 只补下未完成的部分（尾部），不重下已完成的 221MB。
+        ///
+        /// 每任务只允许一次这样的修复重试（_redownloadAttempted），第二次失败直接报错交还用户。
+        /// </summary>
+        private async Task<(bool ok, string msg)> RedownloadWholeAsync(string url, string dest,
+            long expectedTotal, Dictionary<string, string> headers, IProgress<DownloadProgress> progress,
+            CancellationToken cancel, PauseToken pause)
+        {
+            if (_redownloadAttempted)
+                return (false, "内容校验仍未通过（已尝试一次保分片修复重试）。已完成的分片与进度均已保留，"
+                    + "可直接点重试继续补下尾部；若反复出现请更换下载源。");
+            _redownloadAttempted = true;
+
+            // 🚨 不调 ClearPartial！目标文件、.qmeta、分片目录原样保留。
+            string retryUrl = RotateGitHubChannel(url);
+            Log?.Invoke(retryUrl != null
+                ? "[完整性] 校验未通过：保留全部分片与进度，切换到备用通道后继续补下尾部…"
+                : "[完整性] 校验未通过：保留全部分片与进度，按原通道重新补下尾部…");
+            try
+            {
+                // 重新走 AttemptAsync：读回 .qmeta 已有进度，只下未完成的分片。
+                var (ok, msg) = await AttemptAsync(retryUrl ?? url, dest, headers, progress, cancel, pause, DateTime.UtcNow)
+                    .ConfigureAwait(false);
+                if (!ok) return (false, msg);
+
+                long fixedLen = 0;
+                try { fixedLen = new FileInfo(dest).Length; } catch { }
+                if (expectedTotal > 0 && fixedLen != expectedTotal)
+                {
+                    return (false, string.Format("修复重试后大小不符：期望 {0}，实际 {1}（分片已保留，可继续重试）。",
+                        expectedTotal, fixedLen));
+                }
+                Log?.Invoke("[完整性] 保分片修复重试完成且校验通过。");
+                return (true, "");
+            }
+            catch (OperationCanceledException)
+            {
+                return (false, "已取消");
+            }
+            catch (Exception ex)
+            {
+                return (false, ex.GetType().Name + ": " + ex.Message + "（分片已保留，可继续重试）");
+            }
         }
 
         /// <summary>是否是"直链签名/授权已过期"这类错误（重新取链有意义）。</summary>
@@ -3871,9 +4248,14 @@ namespace GeZi.Core.Download
                                 {
                                     // target 落在所有片区之外。正常只有一种情况：已全部合并完（target == total）。
                                     if (target != total)
+                                    {
                                         Log?.Invoke(string.Format(
                                             "合并提前退出：目标文件已有 {0} 字节，但没有任何分片覆盖该偏移（期望 {1}）。"
                                             + "未合并的分片已保留，重试会自动续传。", target, total));
+                                        // 【2026-12-14 账本校正】静默 break 前把 W 按目标文件真实长度
+                                        // 校正回盘，避免虚高 W 让重试以为没缺口（契约 §5②）。
+                                        ReconcilePartsAgainstTarget(dest, plan, target, metaPath, partsDir);
+                                    }
                                     break;
                                 }
                                 next = pick;
@@ -3939,6 +4321,10 @@ namespace GeZi.Core.Download
                                         Log?.Invoke(string.Format(
                                             "合并线程: 分片 {0} 读出 0 字节（想读 {1}，盘上 {2}，已合并 {3}）。",
                                             next, pending, onDisk, inPart));
+                                        // 【2026-12-14 账本校正】把该片 W 回调为真实已合并量，
+                                        // 避免虚高 W 留在 qmeta 让重试跳过缺口（契约 §5②）。
+                                        plan.Parts[next].W = inPart;
+                                        SavePlan(metaPath, plan);
                                     }
                                 }
 
@@ -4922,13 +5308,27 @@ namespace GeZi.Core.Download
                                                         if (slowReadStrikes >= SlowReadStrikes)
                                                         {
                                                             slowReconnects++;
-                                                            Log?.Invoke(string.Format(
-                                                                "[慢连接重连] 片{0} 连接平均速率仅 {1} B/s"
-                                                                + "（{2} 秒内 {3}，已连续 {4} 次采样偏低）"
-                                                                + " → 掐断重连换节点（第 {5}/{6} 次）",
-                                                                idx, avgBps, attemptElapsedMs / 1000,
-                                                                Fmt(attemptBytes), slowReadStrikes,
-                                                                slowReconnects, SlowReconnectMaxPerPart));
+                                                            // 【2026-12-14 日志精简】首条重连打详细信息，
+                                                            // 之后每 10 条打一条汇总，避免 N 片×3 次刷屏。
+                                                            int rcCount = Interlocked.Increment(ref _slowReconnectLogCount);
+                                                            if (rcCount == 1)
+                                                            {
+                                                                Log?.Invoke(string.Format(
+                                                                    "[慢连接重连] 片{0} 连接平均速率仅 {1} B/s"
+                                                                    + "（{2} 秒内 {3}，已连续 {4} 次采样偏低）"
+                                                                    + " → 掐断重连换节点（第 {5}/{6} 次）。"
+                                                                    + "后续同类日志将每 10 次汇总一条。",
+                                                                    idx, avgBps, attemptElapsedMs / 1000,
+                                                                    Fmt(attemptBytes), slowReadStrikes,
+                                                                    slowReconnects, SlowReconnectMaxPerPart));
+                                                            }
+                                                            else if (rcCount % 10 == 0)
+                                                            {
+                                                                Log?.Invoke(string.Format(
+                                                                    "[慢连接重连·汇总] 累计已掐断 {0} 次（最近：片{1} {2} B/s，第 {3}/{4} 次）。",
+                                                                    rcCount, idx, avgBps,
+                                                                    slowReconnects, SlowReconnectMaxPerPart));
+                                                            }
                                                             // 抛 IOException 而非 OperationCanceledException：
                                                             // 前者会走"失败重试"路径（重试 = 新建连接 = 换节点），
                                                             // 后者会被上层当成"被抢占"处理、原样退回队列，
@@ -4951,10 +5351,15 @@ namespace GeZi.Core.Download
                                                 // 掐断次数用尽：认了这条慢路，把计数清掉继续读 ——
                                                 // 关键是**别再抛异常**，否则就是"重连→慢→重连"的死循环。
                                                 slowReadStrikes = 0;
-                                                Log?.Invoke(string.Format(
-                                                    "[诊断·慢读] 片{0} 已掐断重连 {1} 次仍慢，接受当前连接继续读"
-                                                    + "（本片剩 {2}，慢也比反复重连强）",
-                                                    idx, slowReconnects, Fmt(remainHere)));
+                                                // 【2026-12-14 日志精简】每片只打一条"接受慢连接"日志。
+                                                bool logAccepted;
+                                                lock (_slowAcceptedLoggedParts)
+                                                    logAccepted = _slowAcceptedLoggedParts.Add(idx);
+                                                if (logAccepted)
+                                                    Log?.Invoke(string.Format(
+                                                        "[诊断·慢读] 片{0} 已掐断重连 {1} 次仍慢，接受当前连接继续读"
+                                                        + "（本片剩 {2}，慢也比反复重连强）。同一片后续不再重复提示。",
+                                                        idx, slowReconnects, Fmt(remainHere)));
                                             }
 
                                             // 🚨🚨【2026-11-09 修·数据正确性】按**实时**右边界截断。
@@ -5309,9 +5714,22 @@ namespace GeZi.Core.Download
                             }
                             if (cancelledButComplete)
                             {
-                                Log?.Invoke("注意: 下载中途被判中断，但数据已全部到位（"
-                                    + Fmt(total) + "），按成功处理。");
-                                return (true, "");
+                                // 🚨【2026-12-13 修】绝不能只看长度就报成功：
+                                // 用户实测「重试后显示成功」的 .exe 文件大小完全正确，
+                                // 内容却是随机字节（头 AD-84-2A-57，不是 MZ），运行不了。
+                                // 这里统一走收尾内容校验（防线四文件头 + 尾零 + zip CRC）。
+                                var verdict = await VerifyCompleteAsync(dest, total, cancelToken).ConfigureAwait(false);
+                                if (verdict != null && verdict.Ok)
+                                {
+                                    Log?.Invoke("注意: 下载中途被判中断，但数据已全部到位且内容校验通过（"
+                                        + Fmt(total) + "），按成功处理。");
+                                    return (true, "");
+                                }
+                                // 内容损坏：清掉半成品整文件重下（损坏片段留在盘上只会让
+                                // 下一次续传继续把坏数据当有效数据合并）。
+                                Log?.Invoke("[完整性] 中断后长度到位但内容校验失败，保留分片、轮换通道后修复: "
+                                    + (verdict == null ? "(校验器不可用)" : verdict.UserMessage));
+                                return await RedownloadWholeAsync(url, dest, total, headers, progress, cancel, pause).ConfigureAwait(false);
                             }
                             return (false, "下载中断（已保留断点与已下载部分，重试可续传）");
                         }
@@ -5384,8 +5802,16 @@ namespace GeZi.Core.Download
                     if (!dataComplete)
                         return (false, msg);
 
+                    // 🚨【2026-12-13 修】同上面的 cancelled 分支：长度到位 != 内容正确。
+                    // 传输错误中断后如果内容是坏的，绝不能"按成功处理"。
+                    var afterError = await VerifyCompleteAsync(dest, total, cancelToken).ConfigureAwait(false);
+                    if (afterError != null && !afterError.Ok)
+                    {
+                        Log?.Invoke("[完整性] 传输错误后长度到位但内容校验失败，保留分片、轮换通道后修复: " + afterError.UserMessage);
+                        return await RedownloadWholeAsync(url, dest, total, headers, progress, cancel, pause).ConfigureAwait(false);
+                    }
                     Log?.Invoke("注意: 下载期间出现过传输错误（" + msg
-                        + "），但数据已全部到位（" + Fmt(total) + "），按成功处理。");
+                        + "），但数据已全部到位且内容校验通过（" + Fmt(total) + "），按成功处理。");
                 }
 
                 // ---- 收尾校验 ----
@@ -5398,9 +5824,12 @@ namespace GeZi.Core.Download
                     try { finalLen = new FileInfo(dest).Length; } catch { }
                     if (finalLen != total)
                     {
-                        return (false, string.Format(
-                            "合并后目标文件大小不符：期望 {0}，实际 {1}。分片与进度已保留，可重试续传。",
-                            total, finalLen));
+                        // 【2026-12-14】三方对账：目标文件真实长度 / 合并线程已搬字节 /
+                        // 分片账本 ΣW——区分「没合并完」（重跑合并排空）与「没下完」
+                        // （校准账本 + 保分片续传）。绝不 ClearPartial、不删有效分片。
+                        return await ReconcileAndResumeAsync(url, dest, total,
+                            Interlocked.Read(ref mergedBox[0]), headers, progress,
+                            metaPath, partsDir, cancel, pause).ConfigureAwait(false);
                     }
                 }
 
@@ -5422,7 +5851,11 @@ namespace GeZi.Core.Download
                         {
                             // 落盘证据（零洞区间 / 坏条目清单），供用户反馈与定位
                             IntegrityChecker.WriteReport(dest, verdict);
-                            return (false, verdict.UserMessage);
+                            // 🚨【2026-12-14 架构纠正】绝不删分片！用户明确要求失败任务要能
+                            // "继续续传尾部，不然之前的都白下了，浪费流量"。
+                            // 保留目标文件 + .qmeta + 分片目录，轮换一次通道后从断点补下。
+                            Log?.Invoke("[完整性] 收尾校验失败，保留全部分片与进度，轮换通道后修复: " + verdict.UserMessage);
+                            return await RedownloadWholeAsync(url, dest, total, headers, progress, cancel, pause).ConfigureAwait(false);
                         }
                         if (verdict.PassedAsSource)
                         {
@@ -5596,6 +6029,22 @@ namespace GeZi.Core.Download
                 long sum = 0;
                 foreach (var p in plan.Parts)
                     sum += p.W > 0 ? p.W : 0;
+
+                // 【2026-12-14 账本校准】qmeta 的 W 是"分片写入账本"，可能与目标文件
+                // 真实长度严重脱节（实测 372MB vs 71MB）。用目标文件真实长度封顶，
+                // 让 UI 快照恢复/预填显示真实进度而不是虚高的 99.6%；
+                // 未合并分片可补的那一段已体现在 W 里，封顶后仍不会低估太多。
+                long merged = 0;
+                try
+                {
+                    if (File.Exists(dest))
+                    {
+                        merged = new FileInfo(dest).Length;
+                        if (plan.Total > 0 && merged > plan.Total) merged = plan.Total;
+                    }
+                }
+                catch { }
+                if (merged > 0 && sum > merged) return merged;
                 return sum;
             }
             catch

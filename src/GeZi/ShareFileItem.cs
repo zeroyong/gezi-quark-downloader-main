@@ -37,6 +37,13 @@ namespace GeZi
         public bool IsDir { get; set; }
 
         /// <summary>
+        /// GitHub release asset 的**原始直链**（2026-12-13 新增）。
+        /// <para>null = 网盘文件（走 fid 取链）；非空 = GitHub 附件（下载选中时
+        /// 直接用 MirrorUrl 拼链入队，不走 FetchUrlsWithRetryAsync 取链）。</para>
+        /// </summary>
+        public string DirectUrl { get; set; }
+
+        /// <summary>
         /// 该文件在分享里的**父目录 fid 链**（'/'+fid，2026-11-21 新增）。
         ///
         /// <para>勾选文件夹深度展开时，里面的文件比当前浏览层深好几层，

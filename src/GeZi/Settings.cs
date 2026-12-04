@@ -186,6 +186,13 @@ namespace GeZi
         public const int PartsDirsMax = 20;
 
         /// <summary>
+        /// GitHub 直链的镜像加速前缀（2026-12 新增，默认 gh-proxy）。
+        /// <para>拼接规则 = 前缀 + 原始 GitHub 直链（原样拼接，不做路径改写，
+        /// 移植自 YunX UpdateChecker.kt L53-56）。留空 = 不走镜像、直连 GitHub。</para>
+        /// </summary>
+        public string GitHubMirrorPrefix { get; set; } = "https://cdn.gh-proxy.org/";
+
+        /// <summary>
         /// 登录 Cookie。内存里始终是明文（供 QuarkClient 使用），
         /// 序列化到磁盘时由 Save/Load 做 DPAPI 加解密，字段本身不感知。
         /// </summary>
@@ -416,6 +423,32 @@ namespace GeZi
         /// 存下用户真正粘贴的那条链接，恢复时直接按它的域名判断平台 —— 这才是可靠依据。</para>
         /// </summary>
         public string LastShareUrl { get; set; }
+
+        // ==================== 【2026-12-03】GitHub 浏览位置 ====================
+
+        /// <summary>
+        /// 上次是否停在 GitHub 仓库浏览（true = 列表里显示的是 GitHub 仓库内容）。
+        /// <para>【为什么必须单独记】原来只有「分享模式 / 网盘模式」两种状态，
+        /// GitHub 仓库被当成「网盘模式」写盘（ProviderId 还写死成 "quark"）→
+        /// 用户关掉程序再开，界面跳回上一次的夸克分享、GitHub 列表加载不出来。
+        /// 用户实测反馈「原先不是 GitHub 吗 现在为什么一直重启的话 会展示之前的
+        /// 夸克的网址，而且列表页无法加载 GitHub 不能记忆恢复吗」。</para>
+        /// </summary>
+        public bool LastBrowseWasGitHub { get; set; }
+
+        /// <summary>上次浏览的 GitHub 仓库 owner（配合 LastGitHubRepo 恢复）。</summary>
+        public string LastGitHubOwner { get; set; }
+
+        /// <summary>上次浏览的 GitHub 仓库名。</summary>
+        public string LastGitHubRepo { get; set; }
+
+        /// <summary>
+        /// GitHub README 区的高度（像素，2026-12-03 新增）。
+        /// <para>【用户要求】「readme 展示 应该和下载页的运行日志一样，可以上下调整高度，
+        /// 现在是固定的 并且记忆」——所以把拖拽后的高度持久化，下次解析仓库沿用。</para>
+        /// <para>0 = 用默认值（见 MainWindow 里的 GhReadmeDefaultHeight）。</para>
+        /// </summary>
+        public double GhReadmeHeight { get; set; }
 
         /// <summary>
         /// 登录页当前选中的平台（"quark" / "uc"）。2026-11-02 新增。

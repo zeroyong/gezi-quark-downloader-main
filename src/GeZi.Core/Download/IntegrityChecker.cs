@@ -316,7 +316,81 @@ namespace GeZi.Core.Download
             return r;
         }
 
-        // ==================== 收尾总入口（防线二 + 三编排） ====================
+        // ==================== 防线四：已知文件头校验（2026-12-13 新增） ====================
+
+        /// <summary>
+        /// 已知二进制格式的"魔数"表：扩展名 → 文件头前缀（十六进制）。
+        /// <para>【为什么需要】2026-12-13 用户实测：GitHub 直链 .exe 下载后大小与 API
+        /// 完全一致，但整个文件是**随机字节**（开头 AD-84-2A-57 而不是 MZ），运行报
+        /// 「此应用无法在你的电脑上运行」。旧三层防线全部失守：随机数据无大零段
+        ///（防线一/二无感）、不是 zip（防线三不触发），"长度到位"被当成成功。
+        /// 文件头校验是**零误报**的：这些格式的头字节是规范强制的，不对就一定是坏的。</para>
+        /// <para>【为什么按扩展名驱动】不能只看魔数反推格式——随机数据恰好撞上 MZ
+        /// 两个字节的概率极低，但若反过来"见到 MZ 就放行任意扩展名"就会放过损坏的 zip。
+        /// 只在本表列出的扩展名上校验；.mkv/.mp4/.flac 等无统一强魔数的格式不进表，
+        /// 保持原放行逻辑（不误伤合法文件）。</para>
+        /// </summary>
+        private static readonly KeyValuePair<string, byte[]>[] KnownMagic =
+        {
+            new KeyValuePair<string, byte[]>("exe", new byte[] { 0x4D, 0x5A }),           // MZ
+            new KeyValuePair<string, byte[]>("dll", new byte[] { 0x4D, 0x5A }),
+            new KeyValuePair<string, byte[]>("msi", new byte[] { 0xD0, 0xCF, 0x11, 0xE0 }),
+            new KeyValuePair<string, byte[]>("zip", new byte[] { 0x50, 0x4B, 0x03, 0x04 }),
+            new KeyValuePair<string, byte[]>("pdf", new byte[] { 0x25, 0x50, 0x44, 0x46 }),
+            new KeyValuePair<string, byte[]>("png", new byte[] { 0x89, 0x50, 0x4E, 0x47 }),
+            new KeyValuePair<string, byte[]>("jpg", new byte[] { 0xFF, 0xD8, 0xFF }),
+            new KeyValuePair<string, byte[]>("jpeg", new byte[] { 0xFF, 0xD8, 0xFF }),
+            new KeyValuePair<string, byte[]>("gif", new byte[] { 0x47, 0x49, 0x46 }),
+            new KeyValuePair<string, byte[]>("7z",  new byte[] { 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C }),
+            new KeyValuePair<string, byte[]>("rar", new byte[] { 0x52, 0x61, 0x72, 0x21 }),
+            new KeyValuePair<string, byte[]>("gz",  new byte[] { 0x1F, 0x8B }),
+            new KeyValuePair<string, byte[]>("bz2", new byte[] { 0x42, 0x5A, 0x68 }),
+            new KeyValuePair<string, byte[]>("xz",  new byte[] { 0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00 }),
+        };
+
+        /// <summary>
+        /// 防线四：校验文件头是否符合扩展名声明的格式。
+        /// <para>返回 null = 该扩展名没有强魔数规则（跳过校验）；非 null = 校验结果，
+        /// 其中 Item1=是否通过、Item2=十六进制头字节（写报告用）。</para>
+        /// </summary>
+        public static Tuple<bool, string> CheckKnownMagic(string path)
+        {
+            try
+            {
+                string ext = Path.GetExtension(path ?? "").TrimStart('.').ToLowerInvariant();
+                byte[] expect = null;
+                foreach (var kv in KnownMagic)
+                    if (string.Equals(ext, kv.Key, StringComparison.OrdinalIgnoreCase))
+                    { expect = kv.Value; break; }
+                if (expect == null) return null;   // 无规则：不校验也不误伤
+
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    if (fs.Length < expect.Length)
+                        return Tuple.Create(false, "(文件短于魔数长度)");
+                    var got = new byte[expect.Length];
+                    int read = 0;
+                    while (read < got.Length)
+                    {
+                        int n = fs.Read(got, read, got.Length - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    string hex = BitConverter.ToString(got, 0, read);
+                    if (read < expect.Length) return Tuple.Create(false, hex);
+                    for (int i = 0; i < expect.Length; i++)
+                        if (got[i] != expect[i]) return Tuple.Create(false, hex);
+                    return Tuple.Create(true, hex);
+                }
+            }
+            catch
+            {
+                // 校验器自身故障绝不判下载失败（与其余防线的原则一致）。
+                return null;
+            }
+        }
+
+        // ==================== 收尾总入口（防线二 + 三 + 四编排） ====================
 
         /// <summary>最终判定结果。</summary>
         public sealed class FinalVerdict
@@ -335,6 +409,8 @@ namespace GeZi.Core.Download
             public List<long[]> Holes;
             /// <summary>是否放行（尾零但 zip 全通过 → 源数据本身如此）。</summary>
             public bool PassedAsSource;
+            /// <summary>防线四：文件头实际字节（十六进制）。</summary>
+            public string HeadHex;
         }
 
         /// <summary>
@@ -349,6 +425,25 @@ namespace GeZi.Core.Download
             {
                 v.Ok = true;
                 return v;
+            }
+
+            // ---- 防线四先跑：文件头魔数（最便宜、最确定的一锤）----
+            // 2026-12-13 实测案例：随机字节文件，大小正确、无尾零、非 zip，
+            // 旧三层全放过。.exe 的头必须是 MZ，不对就是内容损坏。
+            var magic = CheckKnownMagic(dest);
+            if (magic != null)
+            {
+                v.HeadHex = magic.Item2;
+                if (!magic.Item1)
+                {
+                    v.Ok = false;
+                    v.UserMessage = string.Format(
+                        "下载内容校验未通过：文件头不是该格式的合法魔数（实际 {0}），"
+                        + "疑似内容损坏（长度可能仍正确）。请整文件重新下载；若反复出现请更换下载源。",
+                        magic.Item2);
+                    return v;
+                }
+                log?.Invoke("[完整性] 文件头校验通过（" + magic.Item2 + "）。");
             }
 
             // ---- 防线三先跑：zip 的 CRC 是精确的，能一锤定音 ----
@@ -443,6 +538,7 @@ namespace GeZi.Core.Download
                     "时间: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
                     "文件大小: " + new FileInfo(v.Path).Length,
                     "尾部零字节: " + v.TailZeroBytes,
+                    "文件头: " + (v.HeadHex ?? "(无强魔数规则)"),
                 };
                 if (v.Zip != null)
                 {
