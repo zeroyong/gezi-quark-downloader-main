@@ -8,8 +8,13 @@ namespace GeZi.Core.GitHub
     /// </summary>
     public static class GitHubUrlBuilder
     {
-        /// <summary>gh-proxy 镜像前缀。</summary>
-        public const string DefaultMirrorPrefix = "https://cdn.gh-proxy.org/";
+        /// <summary>
+        /// gh-proxy 镜像前缀。2026-12-04 从 cdn.gh-proxy.org 换成 gh-proxy.org：
+        /// 实测同一 21MB 文件无 cdn 前缀快约 1.7 倍（26s vs 45s）。
+        /// 两个域名都不支持 Range（返回 200 非 206），所以分片在代理上本来就没用，
+        /// 换域名是零风险提速。
+        /// </summary>
+        public const string DefaultMirrorPrefix = "https://gh-proxy.org/";
 
         /// <summary>
         /// 镜像 URL = 前缀 + 原始 GitHub 直链（原样拼接，不做路径改写）。

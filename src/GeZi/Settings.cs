@@ -190,7 +190,11 @@ namespace GeZi
         /// <para>拼接规则 = 前缀 + 原始 GitHub 直链（原样拼接，不做路径改写，
         /// 移植自 YunX UpdateChecker.kt L53-56）。留空 = 不走镜像、直连 GitHub。</para>
         /// </summary>
-        public string GitHubMirrorPrefix { get; set; } = "https://cdn.gh-proxy.org/";
+        // 【2026-12-04 换域名】实测 21MB 文件：gh-proxy.org 26s/846KB/s vs
+        // cdn.gh-proxy.org 45s/500KB/s（快约 1.7 倍）。两个域名都不支持 Range（返回 200），
+        // 所以分片本来就没用，换域名是零风险提速。SettingsStore.Load 里还会把老用户
+        // 配置里存着的 cdn 前缀一次性迁移到新域名（保留用户自定义的其他前缀）。
+        public string GitHubMirrorPrefix { get; set; } = "https://gh-proxy.org/";
 
         /// <summary>
         /// 登录 Cookie。内存里始终是明文（供 QuarkClient 使用），
@@ -726,6 +730,14 @@ namespace GeZi
 
             // 兼容旧版明文 Cookie：解出来是明文就原样用，下次 Save 时会被自动加密
             s.Cookie = SecretProtector.Unprotect(s.Cookie);
+
+            // 【2026-12-04 老用户镜像域名迁移】实测无 cdn 前缀的 gh-proxy.org 比
+            // cdn.gh-proxy.org 快约 1.7 倍（21MB: 26s vs 45s）。老用户配置里存着旧域名
+            // 就自动升级到新域名；只迁移"恰好是旧默认值"的情况，用户自定义的其他前缀
+            // （含清空=直连）一律不动，尊重用户选择。
+            if (string.Equals((s.GitHubMirrorPrefix ?? "").Trim().TrimEnd('/'),
+                              "https://cdn.gh-proxy.org", StringComparison.OrdinalIgnoreCase))
+                s.GitHubMirrorPrefix = "https://gh-proxy.org/";
             // 并发上限与核心层的 MaxRealConcurrency 保持一致。
             // 旧配置里可能存着 512/8192 这类超出范围的值，读进来时夹到有效范围，
             // 免得 UI 上落不到任何一个合法档位。上限取自核心层常量，避免两处失配。
