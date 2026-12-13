@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
@@ -738,8 +739,8 @@ namespace GeZi
         {
             try
             {
-                if (GhReadmeText == null || _settings == null) return;
-                double h = GhReadmeText.ActualHeight;
+                if (GhReadmeBrowser == null || _settings == null) return;
+                double h = GhReadmeBrowser.ActualHeight;
                 if (h <= 0) return;
                 if (h < 60) h = 60;                       // 太小了没法读
                 if (h > GhReadmeMaxHeight) h = GhReadmeMaxHeight;
@@ -756,12 +757,12 @@ namespace GeZi
         {
             try
             {
-                if (GhReadmeText == null) return;
+                if (GhReadmeBrowser == null) return;
                 double h = (_settings != null && _settings.GhReadmeHeight > 0)
                     ? _settings.GhReadmeHeight : GhReadmeDefaultHeight;
                 if (h < 60) h = GhReadmeDefaultHeight;
                 if (h > GhReadmeMaxHeight) h = GhReadmeMaxHeight;
-                GhReadmeText.Height = h;
+                GhReadmeBrowser.Height = h;
             }
             catch { }
         }
@@ -794,20 +795,19 @@ namespace GeZi
                     GhReadmePanel.Visibility = System.Windows.Visibility.Collapsed;
                     return;
                 }
-                // 第一版纯文本展示原文，限前 5000 字符（避免超长 README 卡 UI）。
-                string text = md.Length > 5000 ? md.Substring(0, 5000) + "\n\n……（README 过长，仅显示前 5000 字符）" : md;
-                // 【2026-12-13 用户要求】不再直接显示 Markdown 源码（`#`、`**`、
-                // `[text](url)`、HTML 标签满屏都是，看着就是一堆没渲染的文本），
-                // 先做轻量格式化：去掉标记符号、保留可读结构（标题/引用/列表/分隔线）。
-                // 图片标签整个剥掉（用户明确表示图片渲染先不做，只要求文字可读 + 源码能下）。
-                text = GhFormatReadmeForDisplay(text);
+                // 【2026-12-14】GitHub 风格渲染：MarkdownRenderer.ToHtml 生成完整 HTML
+                //（深色 CSS / 标题 / 代码块 / 表格 / 粗体 / 链接 + 图片镜像），
+                // WebBrowser.NavigateToString 加载。全程在 UI 线程（ConfigureAwait(true) 已保证）。
+                // 旧的纯文本格式化 GhFormatReadmeForDisplay 不再用于展示。
+                string html = MarkdownRenderer.ToHtml(md, owner, repo, branch,
+                    _settings != null ? _settings.GitHubMirrorPrefix : null);
                 GhReadmeTitle.Text = "README.md · " + owner + "/" + repo;
-                GhReadmeText.Text = text;
+                GhReadmeBrowser.NavigateToString(html);
                 // 应用上次拖拽记住的高度（用户要求「并且记忆」）
                 ApplyGhReadmeHeight();
                 GhReadmePanel.Visibility = System.Windows.Visibility.Visible;
                 // 默认展开（用户上次手动收起过也重置，换仓库就是新上下文）
-                GhReadmeText.Visibility = System.Windows.Visibility.Visible;
+                GhReadmeBrowser.Visibility = System.Windows.Visibility.Visible;
                 if (GhReadmeSplitter != null)
                     GhReadmeSplitter.Visibility = System.Windows.Visibility.Visible;
                 GhReadmeToggleText.Text = "收起";
@@ -823,9 +823,9 @@ namespace GeZi
         {
             try
             {
-                if (GhReadmeText == null) return;
-                bool nowVisible = GhReadmeText.Visibility == System.Windows.Visibility.Visible;
-                GhReadmeText.Visibility = nowVisible
+                if (GhReadmeBrowser == null) return;
+                bool nowVisible = GhReadmeBrowser.Visibility == System.Windows.Visibility.Visible;
+                GhReadmeBrowser.Visibility = nowVisible
                     ? System.Windows.Visibility.Collapsed : System.Windows.Visibility.Visible;
                 // 收起时把拖拽条也藏起来（否则留一条 6px 的空隙和可拖区域）
                 if (GhReadmeSplitter != null)
@@ -836,17 +836,49 @@ namespace GeZi
             catch { }
         }
 
+        /// <summary>
+        /// README WebBrowser 导航拦截（安全红线，契约 §1）：
+        /// README 里的外链**不许在面板内导航**（防脚本文档/跟踪链接），一律取消并
+        /// 走系统浏览器（徽章点击仍能跳 GitHub）。首次 NavigateToString 触发的
+        /// about:blank 放行，否则 HTML 根本加载不出来。
+        /// </summary>
+        private void OnGhReadmeNavigating(object sender,
+            System.Windows.Navigation.NavigatingCancelEventArgs e)
+        {
+            try
+            {
+                if (e == null || e.Uri == null) return;   // NavigateToString 的 about:blank 无 Uri
+                string abs = e.Uri.AbsoluteUri ?? "";
+                if (abs.Equals("about:blank", StringComparison.OrdinalIgnoreCase)) return;
+                if (!e.Uri.IsAbsoluteUri || !(
+                    e.Uri.Scheme == Uri.UriSchemeHttp || e.Uri.Scheme == Uri.UriSchemeHttps))
+                {
+                    e.Cancel = true;   // javascript:/file:/data: 等一律拒绝
+                    return;
+                }
+                e.Cancel = true;       // 外链也拒绝在 WB 内导航
+                Process.Start(new ProcessStartInfo(abs) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                try { Log("[README] 打开外链失败：" + ex.Message); } catch { }
+                e.Cancel = true;
+            }
+        }
+
         /// <summary>离开 GitHub 列表模式（用户重新解析了夸克/UC 分享时调用）。</summary>
         private void GhLeaveMode()
         {
             _ghActive = false;
             _ghOwner = null;
             _ghRepo = null;
-            // 隐藏 README 区（GitHub 上下文已结束）
+            // 隐藏 README 区（GitHub 上下文已结束）+ 释放 WebBrowser 页面
             try
             {
                 if (GhReadmePanel != null)
                     GhReadmePanel.Visibility = System.Windows.Visibility.Collapsed;
+                if (GhReadmeBrowser != null)
+                    GhReadmeBrowser.NavigateToString("");
             }
             catch { }
         }

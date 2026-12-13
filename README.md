@@ -4,7 +4,7 @@
 > 多线程分片下载、边下边播、多账号管理、深色模式。
 > 基于 **.NET Framework 4.8 + WPF** 开发，**零 NuGet 依赖、可完全离线构建**。
 >
-> **当前版本：v2.9.2** · [更新日志](#-更新日志) · [下载](https://github.com/zeroyong/gezi-quark-downloader-main/releases)
+> **当前版本：v2.9.3** · [更新日志](#-更新日志) · [下载](https://github.com/zeroyong/gezi-quark-downloader-main/releases)
 
 <p align="center">
   <img src="src/GeZi/Resources/app-logo.png" width="120" alt="鸽子下载">
@@ -81,7 +81,7 @@
 
 ### 方式一：下载发行版（推荐）
 
-1. 从 [Releases](https://github.com/zeroyong/gezi-quark-downloader-main/releases) 下载 `GeZi-v2.9.2-win64.zip` 并解压到任意目录
+1. 从 [Releases](https://github.com/zeroyong/gezi-quark-downloader-main/releases) 下载 `GeZi-v2.9.3-win64.zip` 并解压到任意目录
 2. 双击 `GeZi.exe` 即可运行
 3. 若系统缺少 .NET Framework 4.8，Windows 会弹窗提示，按引导安装即可
 
@@ -206,7 +206,35 @@ GeZi/
 > 每条都写清楚「**原来怎样 → 现在怎样**」，方便对比。完整改动见
 > [Releases](https://github.com/zeroyong/gezi-quark-downloader-main/releases)。
 
-### v2.9.2（当前）
+### v2.9.3（当前）
+
+本版两大块：**下载中途换链掉速**、**UC 大文件尾部断崖**。另 README 改为网页渲染。
+
+**修复：下载中途换链反而掉速（3.17 → 1.92 MB/s）**
+
+用户实测：夸克任务下到 4.6% 时自动重新取链，速度随即掉 40%。对照 Gopeed 源码得到一个决定性结论——**Gopeed 全程「一次取链用到底」，根本没有定时换链**。
+
+| 原来怎样 | 现在怎样 |
+|---|---|
+| 硬编码 `LinkTtlSeconds=300` 当直链寿命，链用到 150 秒就预取换链，下载才 4.6% 就触发 | 停用按时间预取换链，换链只在真 401/403/412 签名失效时走外层路径 |
+| 换链后 256 路连接集体迁移到新 CDN 节点，新节点 TCP 慢启动/TLS 握手 → 掉速 | 一次取链用到底，不主动迁移连接（与 Gopeed 一致） |
+| 实测直链 `Expires` 是小时级（换链时还剩 2 小时），根本没过期却被误判 | 不再用错误的 TTL 估值猜过期，只认服务端的真实失效信号 |
+
+**修复：UC 大文件剩 40MB 断崖到 13 B/s 后停滞中止**
+
+用户实测：340.76MB / 256 线程，下到 90.3%（剩 40MB）时活跃连接掉到 30，速度塌到 13 B/s，最终报「网络停滞已中止」；手动重试立刻回到 1.56 MB/s。
+
+| 原来怎样 | 现在怎样 |
+|---|---|
+| 慢读掐断 3 次仍慢就「认了这条慢连接继续读」，13 B/s 磨 40MB 要 35 天 | 本片剩余仍很大（>8MB 或 >剩余一半）时强制换链换节点，从断点续传 |
+| 收尾字节判据仅 ≤16MB，40MB 够不着 → 判「不是收尾」→ 不换链 | 放宽为 ≤16MB ∨ ≤64MB ∨ ≤总量15%，覆盖 40MB 中间态 |
+| — | 红线不变：不删任何分片，从 `Begin+Downloaded` 续传，一字节不丢 |
+
+**改进：GitHub README 改为网页渲染**
+
+不再是一堆没渲染的 Markdown 源码——标题、代码块、粗体、链接、表格像 GitHub 网页一样展示；字号放大、隐藏原生滚动条（滚轮仍可滚）、外链用系统浏览器打开。
+
+### v2.9.2
 
 本版三大块：**GitHub 仓库浏览与源码/Release 下载**、**下载引擎两处硬伤（对齐 Gopeed）**、**取链失败诊断（issue #5）**。
 

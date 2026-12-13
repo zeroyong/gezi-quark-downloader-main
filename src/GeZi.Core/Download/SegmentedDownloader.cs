@@ -233,6 +233,18 @@ namespace GeZi.Core.Download
         private long _lastRemainBytes;
 
         /// <summary>
+        /// 【2026-12-10 新增·UC 大文件尾部断崖】worker 因"慢读且本片剩余仍很大"主动收兵后置位，
+        /// 要求外层主循环**必须换链**（换 CDN 节点）再续传。
+        /// <para>用户实测：UC 340.76MB/256 线程，剩 40MB 时 30/256 连接、13 B/s，掐断 3 次后
+        /// 旧逻辑"认了这条慢连接继续读"= 磨 35 天；而手动重试（换链换节点）立刻回到 1.56MB/s。
+        /// 对照 gopeed：readTimeout 15s + 64 次重试、从 Begin+Downloaded 续传、不丢字节；它靠重试同一条链
+        /// 换节点，而 GeZi 的慢读重试被限成 3 次，故大剩余量时应升级为任务级失败让外层换链。</para>
+        /// <para>防死循环：不另造计数器 —— 外层换链照常走 refreshed++ / maxRefreshes
+        /// （ComputeMaxLinkRefreshes）配额，达上限自然 break。换链开始后清零本标志。</para>
+        /// </summary>
+        private volatile bool _forceLinkRefresh;
+
+        /// <summary>
         /// 上一次运行时的实际并发路数（0 = 未知）。
         ///
         /// <para>【2026-10-24 新增】主循环判断"收尾阶段"要用它算收尾上限
@@ -256,7 +268,12 @@ namespace GeZi.Core.Download
         /// <summary>动态刷新上限的**封顶值**（见 <see cref="ComputeMaxLinkRefreshes"/>）。</summary>
         private const int MaxLinkRefreshesCap = 60;
 
-        /// <summary>直链的保守 TTL（秒）。夸克实测 5~10 分钟，按 5 分钟估最坏情况。</summary>
+        /// <summary>
+        /// 换链配额估算用的保守 TTL（秒），仅被 <see cref="ComputeMaxLinkRefreshes"/> 使用。
+        /// 【2026-12-10】注意：这**不是**直链真实寿命——实测夸克 Expires 是小时级，
+        /// 这里 300 秒只是" pessimistic 估算下多久该允许换几次链"的配额基准，
+        /// 不再用于触发预取换链（预取已整体停用，见 RunSegmentedAsync 里的说明）。
+        /// </summary>
         private const int LinkTtlSeconds = 300;
 
         /// <summary>
@@ -265,16 +282,20 @@ namespace GeZi.Core.Download
         /// <para>取 0.5（= 150 秒）而不是 0.9：夸克直链的**实际**存活时间波动很大
         /// （实测 5~10 分钟，也可能更短），留一半余量才来得及。
         /// 预取是"提前备好"而不是"过期补救"，所以宁可早一点。</para>
+        /// <para>【2026-12-10 已停用】按时间预取换链整体删除（掉速元凶，见 RunSegmentedAsync 注释），
+        /// 本常量保留仅为历史记录，当前无引用。</para>
         /// </summary>
         private const double PrefetchAtTtlRatio = 0.5;
 
         /// <summary>
         /// 【2026-10-25 新增】两次预取之间的最短间隔（秒），防止接口被刷爆。
+        /// 【2026-12-10 已停用】随预取 task 一起停用，当前无引用。
         /// </summary>
         private const int PrefetchMinIntervalSec = 60;
 
         /// <summary>
         /// 【2026-10-25 新增】预取轮询周期（秒）。只是"看看该不该换"，不换就白跑一次判断。
+        /// 【2026-12-10 已停用】随预取 task 一起停用，当前无引用。
         /// </summary>
         private const int PrefetchTickSec = 5;
 
@@ -1674,8 +1695,25 @@ namespace GeZi.Core.Download
                 // 每片只剩几十 KB —— 57 > 32 被判"不是收尾"，停滞中止后不换链直接失败）。
                 // 剩余 ≤16MB 时无论多少片都按收尾处理 —— 换链成本（一次取链请求）
                 // 远低于"换到新节点"的收益，磨几分钟不如立刻换。
+                // 【2026-12-10 修·UC 大文件尾部断崖】字节判据放宽，覆盖"40MB 这种中间态"：
+                // 用户实测 340.76MB / 256 线程，剩 40MB 时正好 30 片没下完 ——
+                //   · 片数判据：tailLimit = max(3, 256/8) 封顶 32，剩 30 片卡在边界附近；
+                //   · 旧字节判据：40MB > 16MB 不命中 → 判"不是收尾" → 不换链 → 13 B/s 磨死。
+                // 新判据三选一（任一命中即收尾）：
+                //   ① 剩余 ≤16MB（原判据保留）；
+                //   ② 剩余 ≤64MB（绝对量兜底，覆盖 UC 这种"中间态"）；
+                //   ③ 剩余 ≤总量 15%（相对量，适配超大文件；要求已下 >5%，防刚开始误判收尾）。
+                // 换链成本只有一次取链请求，远低于"在坏节点上磨几小时"，宁可放宽。
+                long remainBytes = _lastRemainBytes;
+                long probedTotal = _lastProbedTotal;
+                bool byteTail = remainBytes > 0
+                    && (remainBytes <= 16L * 1024 * 1024
+                        || remainBytes <= 64L * 1024 * 1024
+                        || (probedTotal > 0
+                            && remainBytes * 100 <= probedTotal * 15
+                            && remainBytes < probedTotal * 95 / 100));
                 bool tailStall = (_lastRemainParts > 0 && _lastRemainParts <= tailLimit)
-                    || (_lastRemainBytes > 0 && _lastRemainBytes <= 16L * 1024 * 1024);
+                    || byteTail;
 
                 // 【2026-12-14】GitHub 通道轮换：收尾停滞时把"镜像↔原始直链"互换一条，
                 // 不依赖 LinkRefresher（GitHub 任务没有取链回调，原来在 :1601 直接 break，
@@ -1683,7 +1721,10 @@ namespace GeZi.Core.Download
                 bool canRotate = IsGitHubChannel(url) && !_githubChannelRotated;
                 if ((LinkRefresher == null && !canRotate) || refreshed >= maxRefreshes)
                     break;
-                if (!IsSignatureExpired(msg) && !tailStall && !canRotate)
+                // 【2026-12-10 修·UC 大文件尾部断崖】_forceLinkRefresh 是慢读分支置位的"必须换链"标志：
+                // 这条链已把某个大剩余片拖到 13 B/s，重试同一链大概率还是同一个慢节点，必须换链。
+                // 不另造计数器 —— 换链配额照常走 refreshed++ / maxRefreshes，达上限自然 break。
+                if (!IsSignatureExpired(msg) && !tailStall && !canRotate && !_forceLinkRefresh)
                     break;
 
                 // GitHub 无回调：优先走内置通道轮换。
@@ -1706,6 +1747,10 @@ namespace GeZi.Core.Download
                     // 换链后重置，避免下一轮把普通失败也当成尾部停滞
                     _lastRemainParts = 0;
                 }
+                // 【2026-12-10】进入换链流程即清零强制换链标志，
+                // 防止下一轮（若新链又慢）把旧标志当成"必须换"而跳过配额判断；
+                // 新一轮若真又慢，慢读分支会重新置位。
+                _forceLinkRefresh = false;
 
                 cancel.ThrowIfCancellationRequested();
 
@@ -3681,123 +3726,34 @@ namespace GeZi.Core.Download
                 // 所以用一个可写盒把它桥接过去。
                 int workerCountBox = 0;
 
-                // ==================== 【2026-10-25 新增】主动预取直链 ====================
+                // ==================== 【2026-12-10 修·去掉按时间预取换链】====================
                 //
-                // 【要解决什么｜用户实测】
-                // 669MB 的文件下到 665MB（99.3%）时，连接数从 240 骤降到 4，
-                // 速度 0 B/s，卡住十几分钟。事后测那条直链 → **HTTP 403**（签名过期）。
+                // 【用户实测】夸克下载早期换链后掉速：
+                //   19:13:54  3.17 MB/s  4.5%
+                //   19:14:10  换链成功 host=dl-pc-zb.drive.quark.cn
+                //   19:14:14  1.92 MB/s  4.8%   ← 掉速 40%
                 //
-                // 【为什么原来的自愈不够】
-                // 原逻辑是"等 401/403/412 出现 → 让所有 worker 停下 → 外层换链"。
-                // 问题有三：
-                //   ① 从"链刚失效"到"所有 worker 都撞上 403"之间，一直在白跑；
-                //   ② 收尾阶段只剩少数分片时，撞 403 的 worker 直接 return 不再领片，
-                //      于是"看着在下载、其实已经没人干活"（本次就是这个形态）；
-                //   ③ 换链后所有连接重建，又要重新慢启动。
+                // 【根因】旧逻辑用 LinkTtlSeconds=300（注释"夸克实测 5~10 分钟按 5 分钟估"）
+                // 估算 TTL，dueByTime = ageSec >= 300*0.5 = 150 秒，在下载才 4.6% 时就触发预取换链；
+                // 换 linkBox.Url 后 256 路连接**新建连时**集体迁移到新 CDN 节点，
+                // 新节点 TCP 慢启动 + TLS 握手 → 掉速。而实测夸克直链 Expires 是**小时级**
+                // （UC 那条到 02:08，换链时还剩 2 小时），TTL 被严重低估。
                 //
-                // 【现在的做法】在链**还没过期**时就提前换好，放进 linkBox：
-                //   · 只换盒子里的引用，**不掐断任何在飞连接** —— 零成本热切换；
-                //   · worker 下次建连自然用新链，不用等报错、不用重建已有连接；
-                //   · 真遇到 403 时也还有兜底（外层那套自愈逻辑完全保留）。
+                // 【gopeed 对照（决定性调研）】native/gopeed 全仓库**没有任何按时间预取换链**：
+                //   · 唯一换链 API 是 pkg/download/asterlink.go:121 ReplacePausedRequest，
+                //     被动调用、需先 Pause，Flutter 侧零调用；
+                //   · 401/403/412 直接失败（fetcher.go:678-680），重试是重连同一个 URL
+                //     （2/5/10s 退避，从 Begin+Downloaded 续传、不丢字节）；
+                //   · 抗慢读靠 readTimeout 15s + 64 次重试，不换链。
+                // 所以 gopeed 不掉速。
                 //
-                // ⚠️ 为什么按"时间"而不是"剩余字节"：快下完时剩余字节很少，
-                //    但**链可能刚好在这一刻过期**——本次故障正是如此
-                //    （只剩 4MB，却 0 B/s）。按时间预取才能覆盖这种形态。
+                // 【修法】整体停用主动预取 task —— 换链只走外层主循环收到 401/403/412 的真实失效路径
+                // （见 :1686 的 IsSignatureExpired 判断；签名过期时该判断为 true，会正常换链）。
+                // 当初加预取是为了兜"99% 真签名过期卡死"（669MB 下到 665MB），
+                // 那条路径现在由外层 IsSignatureExpired + tailStall 兜住，无需预取。
+                //
+                // prefetchStop 保留（下方 finally 里统一 Cancel/Dispose），但不再有 task 使用它。
                 var prefetchStop = new CancellationTokenSource();
-                if (LinkRefresher != null)
-                {
-                    var prefetchTask = Task.Run(async () =>                    {
-                        long lastPrefetchTicks = 0;
-                        while (!prefetchStop.IsCancellationRequested && !cancelToken.IsCancellationRequested)
-                        {
-                            try { await Task.Delay(PrefetchTickSec * 1000, prefetchStop.Token).ConfigureAwait(false); }
-                            catch { return; }
-
-                            try
-                            {
-                                // 已经下完就没什么好预取的了
-                                if (Interlocked.Read(ref done) >= total) continue;
-                                if (pause != null && pause.IsPaused) continue;
-
-                                long issued = Interlocked.Read(ref linkBox.IssuedTicks);
-                                if (issued <= 0) continue;
-                                double ageSec = (DateTime.UtcNow - new DateTime(issued, DateTimeKind.Utc)).TotalSeconds;
-
-                                // ---- 判定"该不该提前换链" ----
-                                //
-                                // 【2026-10-25 用户提出的形态】「快下载完之前就做好预防：
-                                // 提前请求新链，防止后续无法连接」——正是本次故障
-                                // （669MB 下到 665MB，链过期，剩 4MB 却 0 B/s）。
-                                //
-                                // 两个触发条件，命中任一即预取：
-                                //   ① 时间维度：链已用超过 TTL 的 50%（见 PrefetchAtTtlRatio）
-                                //      —— 覆盖"下载很久、链快到期"的常规场景。
-                                //   ② 收尾维度：**已经进入收尾阶段**（剩余字节不多）
-                                //      且链已用超过 TTL 的 20%。
-                                //      为什么需要它：若下载很快（例如 30 秒就快下完），
-                                //      时间维度永远到不了 50%，但恰恰在这个节骨眼上
-                                //      链一过期就前功尽弃 —— 用户遇到的就是这种。
-                                //      20% 的门槛避免刚开始就乱换链。
-                                long doneNow = Interlocked.Read(ref done);
-                                long remainBytes = total - doneNow;
-
-                                // 收尾门槛：剩余不到 32MB，或剩余比例不到 5%
-                                bool nearFinish = remainBytes > 0
-                                    && (remainBytes <= 32L * 1024 * 1024
-                                        || (total > 0 && remainBytes * 20 <= total));
-
-                                bool dueByTime = ageSec >= LinkTtlSeconds * PrefetchAtTtlRatio;
-                                bool dueByTail = nearFinish && ageSec >= LinkTtlSeconds * 0.2;
-
-                                if (!dueByTime && !dueByTail) continue;
-
-                                // 节流：两次预取至少间隔 PrefetchMinIntervalSec
-                                long nowTicks = DateTime.UtcNow.Ticks;
-                                if (lastPrefetchTicks != 0
-                                    && (nowTicks - lastPrefetchTicks) < TimeSpan.FromSeconds(PrefetchMinIntervalSec).Ticks)
-                                    continue;
-
-                                lastPrefetchTicks = nowTicks;
-                                Log?.Invoke(string.Format(
-                                    "正在提前换链（{0}）：当前直链已用 {1} 秒（TTL {2} 秒），"
-                                    + "为防下到最后因签名过期而卡死，先取一条新链备用。",
-                                    dueByTail && !dueByTime
-                                        ? "已进入收尾，剩余 " + Fmt(remainBytes)
-                                        : "链已用掉一半寿命",
-                                    (int)ageSec, LinkTtlSeconds));
-
-                                string fresh = null;
-                                try { fresh = await LinkRefresher(prefetchStop.Token).ConfigureAwait(false); }
-                                catch (OperationCanceledException) { return; }
-                                catch (Exception ex) { Log?.Invoke("提前换链失败（不影响当前下载）: " + ex.Message); }
-
-                                if (string.IsNullOrEmpty(fresh)
-                                    || string.Equals(fresh, linkBox.Url, StringComparison.Ordinal))
-                                {
-                                    // 拿不到新链 / 与旧链相同：把计时重置，过一会儿再试，
-                                    // **绝不阻断下载** —— 现有链还能用。
-                                    Interlocked.Exchange(ref linkBox.IssuedTicks, DateTime.UtcNow.Ticks);
-                                    continue;
-                                }
-
-                                linkBox.Url = fresh;
-                                Interlocked.Exchange(ref linkBox.IssuedTicks, DateTime.UtcNow.Ticks);
-                                Interlocked.Increment(ref linkBox.Version);
-                                // 桥接给外层主循环：万一预取的新链也立刻被限，外层可以直接用它
-                                _prefetchedUrl = fresh;
-                                Log?.Invoke("已提前换用新直链（在飞连接不受影响，下次建连自动用新链）。");
-                            }
-                            catch (Exception ex)
-                            {
-                                // 预取是"锦上添花"，任何异常都不能影响下载本身
-                                try { Log?.Invoke("提前换链异常（已忽略）: " + ex.Message); } catch { }
-                            }
-                        }
-                    }, prefetchStop.Token);
-                    // 不 await：它是后台守护任务，随 prefetchStop 一起结束。
-                    // 用 _ = 显式表示"故意不等待"，避免编译器警告被当成疏漏。
-                    _ = prefetchTask;
-                }
 
                 var reporter = Task.Run(async () =>
                 {
@@ -5348,10 +5304,38 @@ namespace GeZi.Core.Download
                                             else if (slowReconnects >= SlowReconnectMaxPerPart
                                                      && slowReadStrikes >= SlowReadStrikes)
                                             {
-                                                // 掐断次数用尽：认了这条慢路，把计数清掉继续读 ——
-                                                // 关键是**别再抛异常**，否则就是"重连→慢→重连"的死循环。
+                                                // ============ 【2026-12-10 修·UC 大文件尾部断崖】============
+                                                // 用户实测：UC 340.76MB 下到 90.3%（剩 40MB）时 30/256 连接、13 B/s，
+                                                // 掐断 3 次后旧逻辑"认了这条慢连接继续读"—— 13 B/s 磨 40MB 要 35 天，
+                                                // 最终被停滞看门狗中止；而用户手动重试（换链换节点）立刻回到 1.56MB/s。
+                                                // 对照 gopeed：readTimeout 15s + 64 次重试、从 Begin+Downloaded 续传；
+                                                // GeZi 慢读重试限 3 次，故大剩余量的慢片不该认输，
+                                                // 应置位 _forceLinkRefresh 让外层主循环换链换节点。
+                                                //
+                                                // 判据：本片剩余 >8MB，或 >剩余总量的一半。
+                                                //   · 满足 → 置 _forceLinkRefresh + 掐 watchdog 让全体 worker 收兵
+                                                //     （与签名过期同款收兵机制），外层据此换链、从断点续传；
+                                                //   · 不满足（快下完的小片）→ 保留原"接受慢连接"行为，不搅黄正常收尾。
+                                                // ⚠️ 已写字节全在 part.W 里，换链续传从 Begin+Downloaded 开始，一字节不丢。
+                                                long globalRemain = Volatile.Read(ref remainBytesNow);
+                                                long avgBpsHere = (written - attemptStartWritten) * 1000L
+                                                    / Math.Max(1, NowMs() - attemptStartMs);
+                                                bool bigRemain = remainHere > 8L * 1024 * 1024
+                                                    || (globalRemain > 0 && remainHere * 2 > globalRemain);
+                                                if (bigRemain)
+                                                {
+                                                    _forceLinkRefresh = true;
+                                                    try { watchdog.Cancel(); } catch { }
+                                                    Log?.Invoke(string.Format(
+                                                        "[诊断·慢读] 片{0} 已掐断重连 {1} 次仍慢（{2} B/s），"
+                                                        + "且本片剩 {3}（剩余量很大）→ 不再认输，请求换链换节点后从断点续传。",
+                                                        idx, slowReconnects, avgBpsHere, Fmt(remainHere)));
+                                                    throw new IOException(string.Format(
+                                                        "连接持续过慢（{0} B/s）且本片剩 {1}，主动收兵换链换节点",
+                                                        avgBpsHere, Fmt(remainHere)));
+                                                }
+                                                // 小剩余量：认了这条慢路，把计数清掉继续读。
                                                 slowReadStrikes = 0;
-                                                // 【2026-12-14 日志精简】每片只打一条"接受慢连接"日志。
                                                 bool logAccepted;
                                                 lock (_slowAcceptedLoggedParts)
                                                     logAccepted = _slowAcceptedLoggedParts.Add(idx);

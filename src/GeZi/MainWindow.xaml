@@ -1096,19 +1096,14 @@
                                                   ToolTip="上下拖动可调整 README 高度（会自动记住）"
                                                   DragCompleted="OnGhReadmeSplitterDragCompleted"
                                                   Visibility="Collapsed"/>
-                                    <!-- 正文：纯文本只读，最多 5000 字符；高度由拖拽条控制 -->
-                                    <TextBox x:Name="GhReadmeText" Grid.Row="2"
-                                             IsReadOnly="True" IsReadOnlyCaretVisible="True"
-                                             TextWrapping="Wrap" AcceptsReturn="True"
-                                             FontFamily="Consolas, Microsoft YaHei UI"
-                                             FontSize="12"
-                                             Foreground="{DynamicResource TextSecondaryBrush}"
-                                             Background="Transparent"
-                                             BorderThickness="0"
-                                             Padding="14,0,14,12"
-                                             Height="180"
-                                             VerticalScrollBarVisibility="Auto"
-                                             HorizontalScrollBarVisibility="Disabled"/>
+                                    <!-- 【2026-12-14】正文：WebBrowser 渲染 GitHub 风格 HTML
+                                         （MarkdownRenderer.ToHtml）。Navigating 拦截外链 →
+                                         走系统浏览器，README 面板内绝不导航/执行脚本。
+                                         高度由拖拽条控制并记忆（Settings.GhReadmeHeight）。 -->
+                                    <WebBrowser x:Name="GhReadmeBrowser" Grid.Row="2"
+                                                Navigating="OnGhReadmeNavigating"
+                                                Visibility="Collapsed"
+                                                Height="180"/>
                                 </Grid>
                             </Border>
                         </Grid>
